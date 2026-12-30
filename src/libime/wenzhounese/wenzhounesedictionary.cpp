@@ -15,6 +15,7 @@
 #include "wenzhounesematchstate_p.h"
 #include "zstdfilter.h"
 #include <boost/algorithm/string.hpp>
+#include <boost/container_hash/hash.hpp>
 #include <boost/iostreams/filtering_streambuf.hpp>
 #include <boost/ptr_container/ptr_vector.hpp>
 #include <boost/unordered_map.hpp>
@@ -132,6 +133,25 @@ struct WenzhouneseSegmentGraphPathHasher {
 private:
     const SegmentGraph &graph_;
 };
+
+template <typename Cache>
+auto findInCacheImpl(Cache &cache, const SegmentGraphPath &path,
+                     const WenzhouneseSegmentGraphPathHasher &hasher, int)
+    -> decltype(cache.find(path, hasher, hasher)) {
+    return cache.find(path, hasher, hasher);
+}
+
+template <typename Cache>
+auto findInCacheImpl(Cache &cache, const SegmentGraphPath &path,
+                     const WenzhouneseSegmentGraphPathHasher &hasher, long) {
+    return cache.find(hasher.pathToSyllables(path));
+}
+
+template <typename Cache>
+auto findInCache(Cache &cache, const SegmentGraphPath &path,
+                 const WenzhouneseSegmentGraphPathHasher &hasher) {
+    return findInCacheImpl(cache, path, hasher, 0);
+}
 
 struct SegmentGraphNodeGreater {
     bool operator()(const SegmentGraphNode *lhs,
@@ -324,8 +344,7 @@ bool WenzhouneseDictionaryPrivate::matchWordsForOnePath(
     const SegmentGraphNode &prevNode = *path.path_[path.path_.size() - 2];
     if (context.matchCacheMap_) {
         auto &matchCache = (*context.matchCacheMap_)[path.trie()];
-        auto result =
-            matchCache.find(path.path_, context.hasher_, context.hasher_);
+        auto result = findInCache(matchCache, path.path_, context.hasher_);
         if (!result) {
             result =
                 matchCache.insert(context.hasher_.pathToSyllables(path.path_));
@@ -412,8 +431,7 @@ void WenzhouneseDictionaryPrivate::findMatchesBetween(
 
         if (context.nodeCacheMap_) {
             auto &nodeCache = (*context.nodeCacheMap_)[path.trie()];
-            auto p =
-                nodeCache.find(segmentPath, context.hasher_, context.hasher_);
+            auto p = findInCache(nodeCache, segmentPath, context.hasher_);
             std::shared_ptr<MatchedWenzhouneseTrieNodes> result;
             if (!p) {
                 result = std::make_shared<MatchedWenzhouneseTrieNodes>(

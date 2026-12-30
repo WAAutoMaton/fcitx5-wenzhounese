@@ -7,6 +7,7 @@
 #ifndef _LIBIME_WENZHOUNESE_WENZHOUNESEMATCHSTATE_P_H_
 #define _LIBIME_WENZHOUNESE_WENZHOUNESEMATCHSTATE_P_H_
 
+#include <boost/container_hash/hash.hpp>
 #include <fcitx-utils/macros.h>
 #include <libime/core/lattice.h>
 #include <libime/core/lrucache.h>
