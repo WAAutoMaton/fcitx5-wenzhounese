@@ -256,6 +256,49 @@ bool isStroke(const std::string &input) {
                        [](char c) { return py.count(c); });
 }
 
+std::pair<Text, Text>
+WenzhouneseEngine::preedit(InputContext *inputContext) const {
+    auto *state = inputContext->propertyFor(&factory_);
+    PreeditMode mode =
+        inputContext->capabilityFlags().test(CapabilityFlag::Preedit)
+            ? *config_.preeditMode
+            : PreeditMode::No;
+    const auto &context = state->context_;
+    auto preeditWithCursor = context.preeditWithCursor();
+    Text clientPreedit;
+    Text preedit;
+    switch (mode) {
+    case PreeditMode::ComposingPinyin:
+        if (*config_.preeditCursorPositionAtBeginning) {
+            clientPreedit.append(
+                preeditWithCursor.first.substr(0, preeditWithCursor.second),
+                {TextFormatFlag::HighLight, TextFormatFlag::Underline});
+            clientPreedit.append(
+                preeditWithCursor.first.substr(preeditWithCursor.second),
+                TextFormatFlag::Underline);
+            clientPreedit.setCursor(0);
+        } else {
+            clientPreedit.append(preeditWithCursor.first,
+                                 TextFormatFlag::Underline);
+            clientPreedit.setCursor(preeditWithCursor.second);
+        }
+        break;
+    case PreeditMode::CommitPreview:
+        clientPreedit.append(context.sentence(), TextFormatFlag::Underline);
+        if (*config_.preeditCursorPositionAtBeginning) {
+            clientPreedit.setCursor(0);
+        } else {
+            clientPreedit.setCursor(context.selectedSentence().size());
+        }
+        [[fallthrough]];
+    case PreeditMode::No:
+        preedit.append(preeditWithCursor.first);
+        preedit.setCursor(preeditWithCursor.second);
+        break;
+    }
+    return {std::move(clientPreedit), std::move(preedit)};
+}
+
 void WenzhouneseEngine::updateUI(InputContext *inputContext) {
     inputContext->inputPanel().reset();
 
@@ -320,11 +363,8 @@ void WenzhouneseEngine::updateUI(InputContext *inputContext) {
             }
             inputPanel.setCandidateList(std::move(candidateList));
         }
-        inputPanel.setClientPreedit(
-            Text(context.sentence(), TextFormatFlag::Underline));
-        auto preeditWithCursor = context.preeditWithCursor();
-        Text preedit(preeditWithCursor.first);
-        preedit.setCursor(preeditWithCursor.second);
+        auto [clientPreedit, preedit] = this->preedit(inputContext);
+        inputPanel.setClientPreedit(clientPreedit);
         inputPanel.setPreedit(preedit);
 #if 0
         {
@@ -448,6 +488,10 @@ WenzhouneseEngine::~WenzhouneseEngine() {}
 
 void WenzhouneseEngine::reloadConfig() {
     readAsIni(config_, "conf/wenzhounese.conf");
+    populateConfig();
+}
+
+void WenzhouneseEngine::populateConfig() {
     ime_->setNBest(*config_.nbest);
     ime_->setInnerSegment(*config_.inner);
 }

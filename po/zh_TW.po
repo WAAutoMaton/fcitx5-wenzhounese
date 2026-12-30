@@ -55,3 +55,23 @@ msgstr "顯示預測字詞"
 #, c++-format
 msgid "{0} ({1})"
 msgstr "{0} ({1})"
+
+#: src/engine/engine.h:27
+msgid "Do not show"
+msgstr "不顯示"
+
+#: src/engine/engine.h:28
+msgid "Composing pinyin"
+msgstr "拼音串"
+
+#: src/engine/engine.h:28
+msgid "Commit preview"
+msgstr "提交預覽"
+
+#: src/engine/engine.h:35
+msgid "Preedit Mode"
+msgstr "預編輯模式"
+
+#: src/engine/engine.h:39
+msgid "Fix embedded preedit cursor at the beginning of the preedit"
+msgstr "將內嵌預編輯游標位置固定在預編輯的開頭"

@@ -57,3 +57,23 @@ msgstr "Показать связанные слова"
 #, c++-format
 msgid "{0} ({1})"
 msgstr "{0} ({1})"
+
+#: src/engine/engine.h:27
+msgid "Do not show"
+msgstr "Не показывать"
+
+#: src/engine/engine.h:28
+msgid "Composing pinyin"
+msgstr "Составление Пиньинь"
+
+#: src/engine/engine.h:28
+msgid "Commit preview"
+msgstr "Отправить превью"
+
+#: src/engine/engine.h:35
+msgid "Preedit Mode"
+msgstr "Режим Предварительного Редактирования"
+
+#: src/engine/engine.h:39
+msgid "Fix embedded preedit cursor at the beginning of the preedit"
+msgstr "Зафиксировать встроенный курсор предварительного редактирования в начале."

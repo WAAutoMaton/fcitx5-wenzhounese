@@ -8,24 +8,40 @@
 #define _LIBIME_WENZHOUNESE_ENGINE_ENGINE_H_
 
 #include <fcitx-config/configuration.h>
+#include <fcitx-config/enum.h>
 #include <fcitx-config/iniparser.h>
 #include <fcitx-utils/i18n.h>
+#include <fcitx-utils/misc.h>
 #include <fcitx/action.h>
 #include <fcitx/addonfactory.h>
 #include <fcitx/addonmanager.h>
 #include <fcitx/inputcontextproperty.h>
 #include <fcitx/inputmethodengine.h>
 #include <fcitx/instance.h>
+#include <fcitx/text.h>
 #include <libime/core/prediction.h>
 #include <libime/wenzhounese/wenzhouneseime.h>
 #include <memory>
+#include <utility>
 
 namespace fcitx {
+
+enum class PreeditMode { No, ComposingPinyin, CommitPreview };
+
+FCITX_CONFIG_ENUM_NAME_WITH_I18N(PreeditMode, N_("Do not show"),
+                                 N_("Composing pinyin"), N_("Commit preview"))
 
 FCITX_CONFIGURATION(
     WenzhouneseEngineConfig,
     Option<int, IntConstrain> pageSize{this, "PageSize", "Page size", 5,
                                        IntConstrain(3, 10)};
+    OptionWithAnnotation<PreeditMode, PreeditModeI18NAnnotation> preeditMode{
+        this, "PreeditMode", _("Preedit Mode"),
+        isAndroid() ? PreeditMode::No : PreeditMode::ComposingPinyin};
+    Option<bool> preeditCursorPositionAtBeginning{
+        this, "PreeditCursorPositionAtBeginning",
+        _("Fix embedded preedit cursor at the beginning of the preedit"),
+        !isAndroid() && !isApple() && !isEmscripten()};
     Option<int, IntConstrain> predictionSize{
         this, "PredictionSize", "Prediction Size", 10, IntConstrain(3, 20)};
     Option<bool> predictionEnabled{this, "Prediction", "Enable Prediction ",
@@ -85,8 +101,9 @@ public:
     void setConfig(const RawConfig &config) override {
         config_.load(config, true);
         safeSaveAsIni(config_, "conf/wenzhounese.conf");
-        reloadConfig();
+        populateConfig();
     }
+    void populateConfig();
 
     libime::wenzhounese::WenzhouneseIME *ime() { return ime_.get(); }
 
@@ -94,6 +111,7 @@ public:
     void updatePredict(InputContext *ic);
     std::unique_ptr<CandidateList>
     predictCandidateList(const std::vector<std::string> &words);
+    std::pair<Text, Text> preedit(InputContext *inputContext) const;
     void updateUI(InputContext *inputContext);
 
 private:

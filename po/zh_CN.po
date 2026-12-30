@@ -56,3 +56,23 @@ msgstr "显示联想词组"
 #, c++-format
 msgid "{0} ({1})"
 msgstr "{0} ({1})"
+
+#: src/engine/engine.h:27
+msgid "Do not show"
+msgstr "不显示"
+
+#: src/engine/engine.h:28
+msgid "Composing pinyin"
+msgstr "拼音串"
+
+#: src/engine/engine.h:28
+msgid "Commit preview"
+msgstr "提交预览"
+
+#: src/engine/engine.h:35
+msgid "Preedit Mode"
+msgstr "预编辑模式"
+
+#: src/engine/engine.h:39
+msgid "Fix embedded preedit cursor at the beginning of the preedit"
+msgstr "将嵌入预编辑文本的光标固定在开头"
