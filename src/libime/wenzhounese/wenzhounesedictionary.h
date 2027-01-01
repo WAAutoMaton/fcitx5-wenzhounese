@@ -27,8 +27,8 @@ using WenzhouneseTrie = typename TrieDictionary::TrieType;
 
 class LIBIMEWENZHOUNESE_EXPORT WenzhouneseDictionary : public TrieDictionary {
 public:
-    static const size_t SystemDict = 0;
-    static const size_t UserDict = 1;
+    static constexpr size_t SystemDict = 0;
+    static constexpr size_t UserDict = 1;
     explicit WenzhouneseDictionary();
     ~WenzhouneseDictionary();
 

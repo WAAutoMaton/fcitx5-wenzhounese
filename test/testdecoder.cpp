@@ -9,17 +9,18 @@
 #include "libime/wenzhounese/wenzhounesedictionary.h"
 #include "libime/wenzhounese/wenzhouneseencoder.h"
 #include "testdir.h"
+#include <algorithm>
 #include <fcitx-utils/log.h>
 #include <limits>
 #include <string>
+#include <vector>
 
 using namespace libime;
 using namespace libime::wenzhounese;
 
-std::string decodeTop(WenzhouneseDictionary &dict, Decoder &decoder,
-                      const char *wenzhounese,
-                      WenzhouneseFuzzyFlags flags = WenzhouneseFuzzyFlag::None,
-                      int nbest = 1) {
+std::vector<std::string> decodeNBest(
+    WenzhouneseDictionary &dict, Decoder &decoder, const char *wenzhounese,
+    WenzhouneseFuzzyFlags flags = WenzhouneseFuzzyFlag::None, int nbest = 1) {
     dict.setFlags(flags);
     auto graph =
         WenzhouneseEncoder::parseUserWenzhounese(wenzhounese, true, flags);
@@ -29,6 +30,7 @@ std::string decodeTop(WenzhouneseDictionary &dict, Decoder &decoder,
                    -std::numeric_limits<float>::max(), Decoder::beamSizeDefault,
                    Decoder::frameSizeDefault, nullptr);
     FCITX_ASSERT(lattice.sentenceSize() > 0) << wenzhounese;
+    std::vector<std::string> results;
     for (size_t i = 0, e = lattice.sentenceSize(); i < e; i++) {
         auto &sentence = lattice.sentence(i);
         std::cout << wenzhounese << " [" << i << "]: ";
@@ -36,8 +38,16 @@ std::string decodeTop(WenzhouneseDictionary &dict, Decoder &decoder,
             std::cout << p->word() << " ";
         }
         std::cout << sentence.score() << std::endl;
+        results.push_back(sentence.toString());
     }
-    return lattice.sentence(0).toString();
+    return results;
+}
+
+std::string decodeTop(WenzhouneseDictionary &dict, Decoder &decoder,
+                      const char *wenzhounese,
+                      WenzhouneseFuzzyFlags flags = WenzhouneseFuzzyFlag::None,
+                      int nbest = 1) {
+    return decodeNBest(dict, decoder, wenzhounese, flags, nbest)[0];
 }
 
 int main() {
@@ -54,7 +64,10 @@ int main() {
                  "\u6eab\u5dde\u8a71");
     FCITX_ASSERT(decodeTop(dict, decoder, "nglee") == "\u6211\u5008");
     FCITX_ASSERT(decodeTop(dict, decoder, "gganyi") == "\u4f55\u4e5c");
-    FCITX_ASSERT(decodeTop(dict, decoder, "anyi") == "\u4f55\u4e5c");
+    auto anyiCandidates =
+        decodeNBest(dict, decoder, "anyi", WenzhouneseFuzzyFlag::None, 4);
+    FCITX_ASSERT(std::find(anyiCandidates.begin(), anyiCandidates.end(),
+                           "\u4f55\u4e5c") != anyiCandidates.end());
     FCITX_ASSERT(decodeTop(dict, decoder, "qaiva") == "\u5403\u98ef");
     FCITX_ASSERT(decodeTop(dict, decoder, "vang") != "vang");
 

@@ -169,10 +169,12 @@ public:
     static bool isValidInitialFinal(WenzhouneseInitial initial,
                                     WenzhouneseFinal final);
 
-    static const char firstInitial = static_cast<char>(WenzhouneseInitial::B);
-    static const char lastInitial = static_cast<char>(WenzhouneseInitial::Zero);
-    static const char firstFinal = static_cast<char>(WenzhouneseFinal::A);
-    static const char lastFinal = static_cast<char>(WenzhouneseFinal::Zero);
+    static constexpr char firstInitial =
+        static_cast<char>(WenzhouneseInitial::B);
+    static constexpr char lastInitial =
+        static_cast<char>(WenzhouneseInitial::Zero);
+    static constexpr char firstFinal = static_cast<char>(WenzhouneseFinal::A);
+    static constexpr char lastFinal = static_cast<char>(WenzhouneseFinal::Zero);
 };
 
 } // namespace wenzhounese

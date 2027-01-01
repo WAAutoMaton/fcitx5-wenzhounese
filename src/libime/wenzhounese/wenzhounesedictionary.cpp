@@ -325,7 +325,10 @@ public:
         : graph_(graph), hasher_(graph), callback_(callback), ignore_(ignore),
           matchedPathsMap_(&matchedPaths) {}
 
-    FCITX_INLINE_DEFINE_DEFAULT_DTOR_AND_COPY(WenzhouneseMatchContext);
+    ~WenzhouneseMatchContext() = default;
+    WenzhouneseMatchContext(const WenzhouneseMatchContext &) = default;
+    WenzhouneseMatchContext &
+    operator=(const WenzhouneseMatchContext &) = delete;
 
     const SegmentGraph &graph_;
     WenzhouneseSegmentGraphPathHasher hasher_;
@@ -1011,7 +1014,8 @@ void WenzhouneseDictionary::setFlags(WenzhouneseFuzzyFlags flags) {
     FCITX_D();
     if (d->flags_ != flags) {
         d->flags_ = flags;
-        emit<WenzhouneseDictionary::dictionaryChanged>(SystemDict);
+        const size_t idx = SystemDict;
+        emit<WenzhouneseDictionary::dictionaryChanged>(idx);
     }
 }
 
