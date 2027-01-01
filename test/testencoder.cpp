@@ -6,26 +6,35 @@
 
 #include "libime/wenzhounese/wenzhounesedata.h"
 #include "libime/wenzhounese/wenzhouneseencoder.h"
+#include <algorithm>
 #include <fcitx-utils/log.h>
+#include <set>
+#include <string>
+#include <vector>
 
 using namespace libime;
 using namespace libime::wenzhounese;
 
-void dfs(const SegmentGraph &segs) {
+std::set<std::string> collectPaths(const SegmentGraph &segs) {
     FCITX_ASSERT(segs.checkGraph());
-
-    auto callback = [](const SegmentGraphBase &segs,
-                       const std::vector<size_t> &path) {
+    std::set<std::string> paths;
+    auto callback = [&paths](const SegmentGraphBase &segs,
+                             const std::vector<size_t> &path) {
         size_t s = 0;
+        std::string line;
         for (auto e : path) {
-            std::cout << segs.segment(s, e) << " ";
+            if (!line.empty()) {
+                line += ' ';
+            }
+            line += segs.segment(s, e);
             s = e;
         }
-        std::cout << std::endl;
+        paths.insert(line);
+        std::cout << line << std::endl;
         return true;
     };
-
     segs.dfs(callback);
+    return paths;
 }
 
 int main() {
@@ -55,17 +64,59 @@ int main() {
             << " " << encode;
         FCITX_ASSERT(fullWenzhounese == wenzhounese)
             << " " << fullWenzhounese << " " << wenzhounese;
-        std::cout << encode << "," << std::endl;
     }
 
-    dfs(WenzhouneseEncoder::parseUserWenzhounese("siaehho"));
-    dfs(WenzhouneseEncoder::parseUserWenzhounese("ngng"));
-    dfs(WenzhouneseEncoder::parseUserWenzhounese("nga"));
-    dfs(WenzhouneseEncoder::parseUserWenzhounese("ngnga"));
-    dfs(WenzhouneseEncoder::parseUserWenzhounese("nyihe"));
-    dfs(WenzhouneseEncoder::parseUserWenzhounese("nyi'he"));
-    dfs(WenzhouneseEncoder::parseUserWenzhounese("ivjeu"));
-    dfs(WenzhouneseEncoder::parseUserWenzhounese("uangjeu"));
+    collectPaths(WenzhouneseEncoder::parseUserWenzhounese("siaehho"));
+    collectPaths(WenzhouneseEncoder::parseUserWenzhounese("ngng"));
+    collectPaths(WenzhouneseEncoder::parseUserWenzhounese("nga"));
+    collectPaths(WenzhouneseEncoder::parseUserWenzhounese("ngnga"));
+    collectPaths(WenzhouneseEncoder::parseUserWenzhounese("nyihe"));
+    collectPaths(WenzhouneseEncoder::parseUserWenzhounese("nyi'he"));
+    collectPaths(WenzhouneseEncoder::parseUserWenzhounese("ivjeu"));
+    collectPaths(WenzhouneseEncoder::parseUserWenzhounese("uangjeu"));
+
+    // Verify full DAG segmentation handles internal and 2-char ng splits.
+    auto bangPaths =
+        collectPaths(WenzhouneseEncoder::parseUserWenzhounese("bang"));
+    FCITX_ASSERT(bangPaths.count("bang") == 1);
+    FCITX_ASSERT(bangPaths.count("ba ng") == 1);
+
+    auto bangaPaths =
+        collectPaths(WenzhouneseEncoder::parseUserWenzhounese("banga"));
+    FCITX_ASSERT(bangaPaths.count("bang a") == 1);
+    FCITX_ASSERT(bangaPaths.count("ba nga") == 1);
+
+    auto bboePaths =
+        collectPaths(WenzhouneseEncoder::parseUserWenzhounese("bboe"));
+    FCITX_ASSERT(bboePaths.count("bboe") == 1);
+    FCITX_ASSERT(bboePaths.count("bbo e") == 1);
+
+    // Verify 2004 Shen romanization aliases.
+    auto s2004 = WenzhouneseEncoder::stringToSyllables(
+        "bbie", WenzhouneseFuzzyFlag::Spelling2004);
+    FCITX_ASSERT(s2004.size() == 1);
+    FCITX_ASSERT(s2004[0].first == WenzhouneseInitial::BB);
+    FCITX_ASSERT(s2004[0].second[0].first == WenzhouneseFinal::IAE);
+    FCITX_ASSERT(!s2004[0].second[0].second);
+
+    auto w2004 = WenzhouneseEncoder::stringToSyllables(
+        "wov", WenzhouneseFuzzyFlag::Spelling2004);
+    FCITX_ASSERT(w2004.size() == 1);
+    FCITX_ASSERT(w2004[0].first == WenzhouneseInitial::V);
+    FCITX_ASSERT(w2004[0].second[0].first == WenzhouneseFinal::OEV);
+
+    auto paths2004 = collectPaths(WenzhouneseEncoder::parseUserWenzhounese(
+        "wangwu", true, WenzhouneseFuzzyFlag::Spelling2004));
+    FCITX_ASSERT(paths2004.count("wang wu") == 1);
+
+    // Verify voiced-initial fuzzy matching.
+    auto voiced = WenzhouneseEncoder::stringToSyllables(
+        "ba", WenzhouneseFuzzyFlag::VoicedInitials);
+    FCITX_ASSERT(voiced.size() == 2);
+    FCITX_ASSERT(voiced[0].first == WenzhouneseInitial::B);
+    FCITX_ASSERT(!voiced[0].second[0].second);
+    FCITX_ASSERT(voiced[1].first == WenzhouneseInitial::BB);
+    FCITX_ASSERT(voiced[1].second[0].second);
 
     return 0;
 }

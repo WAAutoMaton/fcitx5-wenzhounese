@@ -3,14 +3,18 @@
  */
 
 #include "libime/wenzhounese/wenzhounesedictionary.h"
+#include "libime/wenzhounese/wenzhouneseencoder.h"
 #include <fcitx-utils/log.h>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
 
 using libime::wenzhounese::WenzhouneseDictFormat;
 using libime::wenzhounese::WenzhouneseDictionary;
+using libime::wenzhounese::WenzhouneseEncoder;
+using libime::wenzhounese::WenzhouneseFuzzyFlag;
 
 using Entries = std::map<std::pair<std::string, std::string>, float>;
 
@@ -34,7 +38,7 @@ void checkEntries(const std::string &text, const Entries &expected) {
     FCITX_ASSERT(actual == expected);
 }
 
-int main() {
+void testLegacyFlatFormat() {
     // B initials and A finals both encode to the dictionary separator byte.
     const Entries expected = {
         {{"\u516b", "ba"}, 0.0f},
@@ -79,5 +83,85 @@ int main() {
         }
         checkEntries(saveText(added, index), expected);
     }
+}
+
+void testLayeredFormatRoundTrip() {
+    std::istringstream charsIn("\u6eab uang 0\n"
+                               "\u6eab iv -0.5\n"
+                               "\u5dde jeu 0\n"
+                               "\u8a71 hho 0\n"
+                               "\u4f55 gga 0\n"
+                               "\u4e5c nyi 0\n");
+    std::istringstream phrasesIn("\u6eab\u5dde 0.25\n"
+                                 "\u6eab\u5dde\u8a71 0.5\n");
+    std::istringstream explicitIn("\u4f55\u4e5c a'nyi 0.75\n");
+
+    WenzhouneseDictionary dict;
+    dict.loadLayered(WenzhouneseDictionary::SystemDict, charsIn, phrasesIn,
+                     &explicitIn);
+    const auto exportedText = saveText(dict, WenzhouneseDictionary::SystemDict);
+    FCITX_ASSERT(exportedText.find("[chars]") != std::string::npos);
+    FCITX_ASSERT(exportedText.find("[phrases]") != std::string::npos);
+    FCITX_ASSERT(exportedText.find("[explicit]") != std::string::npos);
+
+    // Binary round-trip.
+    std::stringstream binary(std::ios::in | std::ios::out | std::ios::binary);
+    dict.save(WenzhouneseDictionary::SystemDict, binary,
+              WenzhouneseDictFormat::Binary);
+    WenzhouneseDictionary restored;
+    restored.load(WenzhouneseDictionary::SystemDict, binary,
+                  WenzhouneseDictFormat::Binary);
+    FCITX_ASSERT(saveText(restored, WenzhouneseDictionary::SystemDict) ==
+                 exportedText);
+
+    // Sectioned text round-trip.
+    std::istringstream textIn(exportedText);
+    WenzhouneseDictionary fromText;
+    fromText.load(WenzhouneseDictionary::SystemDict, textIn,
+                  WenzhouneseDictFormat::Text);
+    FCITX_ASSERT(saveText(fromText, WenzhouneseDictionary::SystemDict) ==
+                 exportedText);
+
+    // Verify matchWords on layered phrase, polyphonic alternative, and explicit
+    // override.
+    std::set<std::string> matched;
+    auto enc = WenzhouneseEncoder::encodeFullWenzhounese("uang'jeu'hho");
+    restored.matchWords(
+        enc.data(), enc.size(),
+        [&matched](std::string_view, std::string_view hanzi, float cost) {
+            matched.emplace(hanzi);
+            FCITX_ASSERT(cost > 0.4f);
+            return true;
+        });
+    FCITX_ASSERT(matched.count("\u6eab\u5dde\u8a71") == 1);
+
+    matched.clear();
+    auto explicitEnc = WenzhouneseEncoder::encodeFullWenzhounese("a'nyi");
+    restored.matchWords(
+        explicitEnc.data(), explicitEnc.size(),
+        [&matched](std::string_view, std::string_view hanzi, float) {
+            matched.emplace(hanzi);
+            return true;
+        });
+    FCITX_ASSERT(matched.count("\u4f55\u4e5c") == 1);
+
+    // Verify voiced fuzzy flag on layered prefix match ("uangjeuho" -> 溫州話).
+    restored.setFlags(WenzhouneseFuzzyFlag::VoicedInitials);
+    auto graph = WenzhouneseEncoder::parseUserWenzhounese(
+        "uangjeuho", true, WenzhouneseFuzzyFlag::VoicedInitials);
+    matched.clear();
+    restored.matchPrefix(graph,
+                         [&matched](const libime::SegmentGraphPath &,
+                                    libime::WordNode &node, float,
+                                    std::unique_ptr<libime::LatticeNodeData>) {
+                             matched.emplace(node.word());
+                             return true;
+                         });
+    FCITX_ASSERT(matched.count("\u6eab\u5dde\u8a71") == 1);
+}
+
+int main() {
+    testLegacyFlatFormat();
+    testLayeredFormatRoundTrip();
     return 0;
 }

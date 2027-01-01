@@ -14,6 +14,7 @@
 #include "wenzhouneseencoder.h"
 #include "wenzhounesematchstate_p.h"
 #include "zstdfilter.h"
+#include <algorithm>
 #include <boost/algorithm/string.hpp>
 #include <boost/container_hash/hash.hpp>
 #include <boost/iostreams/filtering_streambuf.hpp>
@@ -25,10 +26,14 @@
 #include <fstream>
 #include <iomanip>
 #include <istream>
+#include <limits>
 #include <queue>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace libime {
 namespace wenzhounese {
@@ -38,14 +43,145 @@ static const float invalidWenzhouneseCost = -100.0f;
 static const char wenzhouneseHanziSep = '\x01';
 
 static constexpr uint32_t wenzhouneseBinaryFormatMagic = 0x000fc733;
-static constexpr uint32_t wenzhouneseBinaryFormatVersion = 0x2;
+static constexpr uint32_t wenzhouneseBinaryFormatVersion2 = 0x2;
+static constexpr uint32_t wenzhouneseBinaryFormatVersion = 0x3;
+
+static constexpr size_t numInitials = static_cast<size_t>(
+    WenzhouneseEncoder::lastInitial - WenzhouneseEncoder::firstInitial + 1);
+static constexpr size_t numFinals = static_cast<size_t>(
+    WenzhouneseEncoder::lastFinal - WenzhouneseEncoder::firstFinal + 1);
+static constexpr size_t maxLayeredPositions = 512;
+
+struct CharEntry {
+    std::string hanzi;
+    float cost = 0.0f;
+};
+
+struct LayeredDictData {
+    std::vector<std::vector<CharEntry>> syllableChars;
+    WenzhouneseTrie wordTrie;
+
+    LayeredDictData() : syllableChars(numInitials * numFinals) {}
+
+    static size_t slotIndex(char initial, char final) {
+        return static_cast<size_t>(initial - WenzhouneseEncoder::firstInitial) *
+                   numFinals +
+               static_cast<size_t>(final - WenzhouneseEncoder::firstFinal);
+    }
+
+    static bool isValidSlot(char initial, char final) {
+        return WenzhouneseEncoder::isValidInitial(initial) &&
+               WenzhouneseEncoder::isValidFinal(final);
+    }
+
+    void addChar(char initial, char final, std::string hanzi, float cost) {
+        if (!isValidSlot(initial, final) || hanzi.empty()) {
+            return;
+        }
+        auto &bucket = syllableChars[slotIndex(initial, final)];
+        for (auto &existing : bucket) {
+            if (existing.hanzi == hanzi) {
+                if (cost > existing.cost) {
+                    existing.cost = cost;
+                }
+                return;
+            }
+        }
+        bucket.push_back(CharEntry{std::move(hanzi), cost});
+    }
+
+    bool empty() const {
+        if (!wordTrie.empty()) {
+            return false;
+        }
+        for (const auto &bucket : syllableChars) {
+            if (!bucket.empty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+struct CandidateChar {
+    const std::string *hanzi = nullptr;
+    char initial = 0;
+    char final = 0;
+    float cost = 0.0f;
+};
+
+static std::vector<CandidateChar>
+expandSyllablesToChars(const LayeredDictData &layered,
+                       const MatchedWenzhouneseSyllables &syls) {
+    std::vector<CandidateChar> result;
+    std::unordered_map<std::string_view, size_t> seen;
+
+    auto appendBucket = [&](char initial, char final, float extraCost) {
+        if (!LayeredDictData::isValidSlot(initial, final)) {
+            return;
+        }
+        const auto &bucket =
+            layered.syllableChars[LayeredDictData::slotIndex(initial, final)];
+        for (const auto &entry : bucket) {
+            const float totalCost = entry.cost + extraCost;
+            auto [iter, inserted] = seen.emplace(entry.hanzi, result.size());
+            if (inserted) {
+                result.push_back(
+                    CandidateChar{&entry.hanzi, initial, final, totalCost});
+            } else if (totalCost > result[iter->second].cost) {
+                result[iter->second] =
+                    CandidateChar{&entry.hanzi, initial, final, totalCost};
+            }
+        }
+    };
+
+    for (const auto &syl : syls) {
+        const auto initialEnum = syl.first;
+        const char initial = static_cast<char>(initialEnum);
+        if (!WenzhouneseEncoder::isValidInitial(initial)) {
+            continue;
+        }
+        const auto &finals = syl.second;
+        if (finals.empty()) {
+            continue;
+        }
+        if (finals.size() > 1 || finals[0].first != WenzhouneseFinal::Invalid) {
+            for (const auto &[finalEnum, isFuzzy] : finals) {
+                if (finalEnum == WenzhouneseFinal::Invalid) {
+                    continue;
+                }
+                const float extra = isFuzzy ? fuzzyCost : 0.0f;
+                appendBucket(initial, static_cast<char>(finalEnum), extra);
+            }
+        } else {
+            const bool initFuzzy = finals[0].second;
+            const int fuzzyFactor = WenzhouneseEncoder::isValidInitialFinal(
+                                        initialEnum, WenzhouneseFinal::Zero)
+                                        ? 10
+                                        : 1;
+            for (char test = WenzhouneseEncoder::firstFinal;
+                 test <= WenzhouneseEncoder::lastFinal; test++) {
+                const auto curFinal = static_cast<WenzhouneseFinal>(test);
+                if (WenzhouneseEncoder::isValidInitialFinal(initialEnum,
+                                                            curFinal)) {
+                    const int penalty =
+                        (curFinal == WenzhouneseFinal::Zero ? 0 : fuzzyFactor) +
+                        (initFuzzy ? 1 : 0);
+                    appendBucket(initial, test,
+                                 static_cast<float>(penalty) * fuzzyCost);
+                }
+            }
+        }
+    }
+    return result;
+}
 
 struct WenzhouneseSegmentGraphPathHasher {
     WenzhouneseSegmentGraphPathHasher(const SegmentGraph &graph)
         : graph_(graph) {}
 
-    // Generate a "|" separated raw wenzhounese string from given path, skip all
-    // separator.
+    // Generate a "|" separated raw wenzhounese string from given path, skipping
+    // all separators.
     std::string pathToSyllables(const SegmentGraphPath &path) const {
         std::string result;
         result.reserve(path.size() + path.back()->index() -
@@ -68,7 +204,7 @@ struct WenzhouneseSegmentGraphPathHasher {
         return result;
     }
 
-    // Generate hash for path but avoid allocate the string.
+    // Generate hash for path without allocating a string.
     size_t operator()(const SegmentGraphPath &path) const {
         if (path.size() <= 1) {
             return 0;
@@ -94,9 +230,6 @@ struct WenzhouneseSegmentGraphPathHasher {
         return seed;
     }
 
-    // Check equality of wenzhounese string and the path. The string s should be
-    // equal to pathToSyllables(path), but this function just try to avoid
-    // allocate a string for comparisin.
     bool operator()(const SegmentGraphPath &path, const std::string &s) const {
         if (path.size() <= 1) {
             return false;
@@ -160,7 +293,7 @@ struct SegmentGraphNodeGreater {
     }
 };
 
-// Check if the prev not is a wenzhounese. Separator always contrains in its own
+// Check if the prev node is a separator. Separators are always in their own
 // segment.
 const SegmentGraphNode *prevIsSeparator(const SegmentGraph &graph,
                                         const SegmentGraphNode &node) {
@@ -209,6 +342,19 @@ public:
     WenzhouneseDictionaryPrivate(WenzhouneseDictionary *q)
         : fcitx::QPtrHolder<WenzhouneseDictionary>(q) {}
 
+    void ensureLayeredSize(size_t idx) {
+        if (layeredDicts_.size() <= idx) {
+            layeredDicts_.resize(idx + 1);
+        }
+    }
+
+    const LayeredDictData *layeredDict(size_t idx) const {
+        if (idx < layeredDicts_.size()) {
+            return layeredDicts_[idx].get();
+        }
+        return nullptr;
+    }
+
     void addEmptyMatch(const WenzhouneseMatchContext &context,
                        const SegmentGraphNode &currentNode,
                        MatchedWenzhounesePaths &currentMatches) const;
@@ -225,6 +371,9 @@ public:
 
     void matchNode(const WenzhouneseMatchContext &context,
                    const SegmentGraphNode &currentNode) const;
+
+    std::vector<std::unique_ptr<LayeredDictData>> layeredDicts_;
+    WenzhouneseFuzzyFlags flags_ = WenzhouneseFuzzyFlag::None;
 };
 
 void WenzhouneseDictionaryPrivate::addEmptyMatch(
@@ -232,7 +381,6 @@ void WenzhouneseDictionaryPrivate::addEmptyMatch(
     MatchedWenzhounesePaths &currentMatches) const {
     FCITX_Q();
     const SegmentGraph &graph = context.graph_;
-    // Create a new starting point for current node, and put it in matchResult.
     if (&currentNode != &graph.end() &&
         !boost::starts_with(
             graph.segment(currentNode.index(), currentNode.index() + 1),
@@ -245,8 +393,14 @@ void WenzhouneseDictionaryPrivate::addEmptyMatch(
         vec.push_back(&currentNode);
         for (size_t i = 0; i < q->dictSize(); i++) {
             auto &trie = *q->trie(i);
-            currentMatches.emplace_back(&trie, 0, vec);
-            currentMatches.back().triePositions().emplace_back(0, 0);
+            if (!trie.empty()) {
+                currentMatches.emplace_back(&trie, 0, vec);
+                currentMatches.back().triePositions().emplace_back(0, 0);
+            }
+            if (const auto *layered = layeredDict(i)) {
+                currentMatches.emplace_back(layered, 0, vec);
+                currentMatches.back().layeredPositions().emplace_back();
+            }
         }
     }
 }
@@ -259,8 +413,7 @@ traverseAlongPathOneStepBySyllables(const MatchedWenzhounesePath &path,
         uint64_t _pos;
         size_t fuzzies;
         std::tie(_pos, fuzzies) = pr;
-        for (auto &syl : syls) {
-            // make a copy
+        for (const auto &syl : syls) {
             auto pos = _pos;
             auto initial = static_cast<char>(syl.first);
             auto result = path.trie()->traverse(&initial, 1, pos);
@@ -274,21 +427,23 @@ traverseAlongPathOneStepBySyllables(const MatchedWenzhounesePath &path,
                 auto result = path.trie()->traverse(&final, 1, pos);
 
                 if (!WenzhouneseTrie::isNoPath(result)) {
-                    size_t newFuzzies = fuzzies + fuzzy;
+                    size_t newFuzzies = fuzzies + static_cast<size_t>(fuzzy);
                     positions.emplace_back(pos, newFuzzies);
                 }
             };
             if (finals.size() > 1 ||
                 finals[0].first != WenzhouneseFinal::Invalid) {
-                for (auto final : finals) {
-                    updateNext(static_cast<char>(final.first), 0, pos);
+                for (const auto &final : finals) {
+                    updateNext(static_cast<char>(final.first),
+                               final.second ? 1 : 0, pos);
                 }
             } else {
+                const int initFuzzy = finals[0].second ? 1 : 0;
                 // Prefer standalone syllables over initial-only matches.
-                int fuzzyFactor = WenzhouneseEncoder::isValidInitialFinal(
-                                      syl.first, WenzhouneseFinal::Zero)
-                                      ? 10
-                                      : 1;
+                const int fuzzyFactor = WenzhouneseEncoder::isValidInitialFinal(
+                                            syl.first, WenzhouneseFinal::Zero)
+                                            ? 10
+                                            : 1;
                 for (char test = WenzhouneseEncoder::firstFinal;
                      test <= WenzhouneseEncoder::lastFinal; test++) {
                     auto curFinal = static_cast<WenzhouneseFinal>(test);
@@ -297,7 +452,8 @@ traverseAlongPathOneStepBySyllables(const MatchedWenzhounesePath &path,
                         updateNext(test,
                                    (curFinal == WenzhouneseFinal::Zero
                                         ? 0
-                                        : fuzzyFactor),
+                                        : fuzzyFactor) +
+                                       initFuzzy,
                                    pos);
                     }
                 }
@@ -307,6 +463,119 @@ traverseAlongPathOneStepBySyllables(const MatchedWenzhounesePath &path,
     return positions;
 }
 
+static void traverseLayeredOneStep(const MatchedWenzhounesePath &path,
+                                   const MatchedWenzhouneseSyllables &syls,
+                                   MatchedWenzhouneseTrieNodes &out) {
+    const LayeredDictData *layered = path.layered();
+    if (!layered) {
+        return;
+    }
+    const auto chars = expandSyllablesToChars(*layered, syls);
+    if (chars.empty()) {
+        return;
+    }
+
+    if (path.size() == 0) {
+        // Length-1 step: emit every matching single character and seed the
+        // Hanzi word trie for 2+ syllable phrases.
+        out.layeredMatches_.reserve(chars.size());
+        std::unordered_map<uint64_t, size_t> posIndex;
+        for (const auto &ch : chars) {
+            char encoded[2] = {ch.initial, ch.final};
+            out.layeredMatches_.emplace_back(*ch.hanzi, ch.cost,
+                                             std::string_view(encoded, 2));
+
+            if (!layered->wordTrie.empty()) {
+                uint64_t nextPos = 0;
+                auto res = layered->wordTrie.traverse(
+                    ch.hanzi->data(), ch.hanzi->size(), nextPos);
+                if (!WenzhouneseTrie::isNoPath(res)) {
+                    auto [it, inserted] =
+                        posIndex.emplace(nextPos, out.layeredPositions_.size());
+                    if (inserted) {
+                        LayeredTriePosition state;
+                        state.wordPos = nextPos;
+                        state.accCost = ch.cost;
+                        state.word = *ch.hanzi;
+                        state.encodedWenzhounese.assign(encoded, 2);
+                        out.layeredPositions_.push_back(std::move(state));
+                    } else if (ch.cost >
+                               out.layeredPositions_[it->second].accCost) {
+                        auto &existing = out.layeredPositions_[it->second];
+                        existing.accCost = ch.cost;
+                        existing.encodedWenzhounese.assign(encoded, 2);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (layered->wordTrie.empty() || path.layeredPositions().empty()) {
+        return;
+    }
+
+    std::unordered_map<uint64_t, size_t> posIndex;
+    std::vector<std::pair<bool, float>> hasPhraseValue;
+    for (const auto &prev : path.layeredPositions()) {
+        for (const auto &ch : chars) {
+            uint64_t nextPos = prev.wordPos;
+            auto res = layered->wordTrie.traverse(ch.hanzi->data(),
+                                                  ch.hanzi->size(), nextPos);
+            if (WenzhouneseTrie::isNoPath(res)) {
+                continue;
+            }
+            const float newCost = prev.accCost + ch.cost;
+            const bool isWord = !WenzhouneseTrie::isNoValue(res);
+            auto [it, inserted] =
+                posIndex.emplace(nextPos, out.layeredPositions_.size());
+            if (inserted) {
+                LayeredTriePosition state;
+                state.wordPos = nextPos;
+                state.accCost = newCost;
+                state.word.reserve(prev.word.size() + ch.hanzi->size());
+                state.word = prev.word;
+                state.word += *ch.hanzi;
+                state.encodedWenzhounese.reserve(
+                    prev.encodedWenzhounese.size() + 2);
+                state.encodedWenzhounese = prev.encodedWenzhounese;
+                state.encodedWenzhounese.push_back(ch.initial);
+                state.encodedWenzhounese.push_back(ch.final);
+                out.layeredPositions_.push_back(std::move(state));
+                hasPhraseValue.emplace_back(isWord, isWord ? res : 0.0f);
+            } else if (newCost > out.layeredPositions_[it->second].accCost) {
+                auto &existing = out.layeredPositions_[it->second];
+                existing.accCost = newCost;
+                existing.encodedWenzhounese.reserve(
+                    prev.encodedWenzhounese.size() + 2);
+                existing.encodedWenzhounese = prev.encodedWenzhounese;
+                existing.encodedWenzhounese.push_back(ch.initial);
+                existing.encodedWenzhounese.push_back(ch.final);
+            }
+        }
+    }
+
+    for (size_t i = 0; i < out.layeredPositions_.size(); ++i) {
+        if (hasPhraseValue[i].first) {
+            const auto &st = out.layeredPositions_[i];
+            out.layeredMatches_.emplace_back(
+                st.word, hasPhraseValue[i].second + st.accCost,
+                st.encodedWenzhounese);
+        }
+    }
+
+    if (out.layeredPositions_.size() > maxLayeredPositions) {
+        std::nth_element(
+            out.layeredPositions_.begin(),
+            out.layeredPositions_.begin() + maxLayeredPositions,
+            out.layeredPositions_.end(),
+            [](const LayeredTriePosition &lhs, const LayeredTriePosition &rhs) {
+                return lhs.accCost > rhs.accCost;
+            });
+        out.layeredPositions_.resize(maxLayeredPositions);
+    }
+}
+
 template <typename T>
 void matchWordsOnTrie(const MatchedWenzhounesePath &path, const T &callback) {
     const char sep = wenzhouneseHanziSep;
@@ -314,7 +583,7 @@ void matchWordsOnTrie(const MatchedWenzhounesePath &path, const T &callback) {
         uint64_t pos;
         size_t fuzzies;
         std::tie(pos, fuzzies) = pr;
-        float extraCost = fuzzies * fuzzyCost;
+        float extraCost = static_cast<float>(fuzzies) * fuzzyCost;
         auto result = path.trie()->traverse(&sep, 1, pos);
         if (WenzhouneseTrie::isNoPath(result)) {
             continue;
@@ -342,8 +611,22 @@ bool WenzhouneseDictionaryPrivate::matchWordsForOnePath(
     bool matched = false;
     assert(path.path_.size() >= 2);
     const SegmentGraphNode &prevNode = *path.path_[path.path_.size() - 2];
+
+    if (path.layered()) {
+        for (auto &item : path.result_->layeredMatches_) {
+            context.callback_(path.path_, item.word_, item.value_,
+                              std::make_unique<WenzhouneseLatticeNodePrivate>(
+                                  item.encodedWenzhounese_));
+            if (path.size() == 1 &&
+                path.path_[path.path_.size() - 2] == &prevNode) {
+                matched = true;
+            }
+        }
+        return matched;
+    }
+
     if (context.matchCacheMap_) {
-        auto &matchCache = (*context.matchCacheMap_)[path.trie()];
+        auto &matchCache = (*context.matchCacheMap_)[path.cacheKey()];
         auto result = findInCache(matchCache, path.path_, context.hasher_);
         if (!result) {
             result =
@@ -402,17 +685,15 @@ void WenzhouneseDictionaryPrivate::findMatchesBetween(
     const SegmentGraph &graph = context.graph_;
     auto &matchedPathsMap = *context.matchedPathsMap_;
     auto wenzhounese = graph.segment(prevNode, currentNode);
-    // If predecessor is a separator, just copy every existing match result
-    // over and don't traverse on the trie.
+    // If predecessor is a separator, copy every existing match result over and
+    // do not traverse on the trie.
     if (boost::starts_with(wenzhounese, "\'")) {
         const auto &prevMatches = matchedPathsMap[&prevNode];
         for (auto &match : prevMatches) {
-            // copy the path, and append current node.
             auto path = match.path_;
             path.push_back(&currentNode);
             currentMatches.emplace_back(match.result_, std::move(path));
         }
-        // If the last segment is separator, there
         if (&currentNode == &graph.end()) {
             WordNode word("", 0);
             context.callback_({&prevNode, &currentNode}, word, 0, nullptr);
@@ -420,52 +701,64 @@ void WenzhouneseDictionaryPrivate::findMatchesBetween(
         return;
     }
 
-    const auto syls = WenzhouneseEncoder::stringToSyllables(wenzhounese);
+    const auto syls =
+        WenzhouneseEncoder::stringToSyllables(wenzhounese, flags_);
     const MatchedWenzhounesePaths &prevMatchedPaths =
         matchedPathsMap[&prevNode];
     MatchedWenzhounesePaths newPaths;
     for (auto &path : prevMatchedPaths) {
-        // Make a copy of path so we can modify based on it.
         auto segmentPath = path.path_;
         segmentPath.push_back(&currentNode);
 
+        auto hasMatchOrContinuation = [](const MatchedWenzhouneseTrieNodes &r) {
+            return !r.triePositions_.empty() || !r.layeredPositions_.empty() ||
+                   !r.layeredMatches_.empty();
+        };
+
         if (context.nodeCacheMap_) {
-            auto &nodeCache = (*context.nodeCacheMap_)[path.trie()];
+            auto &nodeCache = (*context.nodeCacheMap_)[path.cacheKey()];
             auto p = findInCache(nodeCache, segmentPath, context.hasher_);
             std::shared_ptr<MatchedWenzhouneseTrieNodes> result;
             if (!p) {
-                result = std::make_shared<MatchedWenzhouneseTrieNodes>(
-                    path.trie(), path.size() + 1);
+                if (path.layered()) {
+                    result = std::make_shared<MatchedWenzhouneseTrieNodes>(
+                        path.layered(), path.size() + 1);
+                    traverseLayeredOneStep(path, syls, *result);
+                } else {
+                    result = std::make_shared<MatchedWenzhouneseTrieNodes>(
+                        path.trie(), path.size() + 1);
+                    result->triePositions_ =
+                        traverseAlongPathOneStepBySyllables(path, syls);
+                }
                 nodeCache.insert(context.hasher_.pathToSyllables(segmentPath),
                                  result);
-                result->triePositions_ =
-                    traverseAlongPathOneStepBySyllables(path, syls);
             } else {
                 result = *p;
                 assert(result->size_ == path.size() + 1);
             }
 
-            if (result->triePositions_.size()) {
+            if (hasMatchOrContinuation(*result)) {
                 newPaths.emplace_back(result, segmentPath);
             }
         } else {
-            // make an empty one
-            newPaths.emplace_back(path.trie(), path.size() + 1, segmentPath);
-
-            newPaths.back().result_->triePositions_ =
-                traverseAlongPathOneStepBySyllables(path, syls);
-            // if there's nothing, pop it.
-            if (!newPaths.back().triePositions().size()) {
+            if (path.layered()) {
+                newPaths.emplace_back(path.layered(), path.size() + 1,
+                                      segmentPath);
+                traverseLayeredOneStep(path, syls, *newPaths.back().result_);
+            } else {
+                newPaths.emplace_back(path.trie(), path.size() + 1,
+                                      segmentPath);
+                newPaths.back().result_->triePositions_ =
+                    traverseAlongPathOneStepBySyllables(path, syls);
+            }
+            if (!hasMatchOrContinuation(*newPaths.back().result_)) {
                 newPaths.pop_back();
             }
         }
     }
 
     if (!context.ignore_.count(&currentNode)) {
-        // after we match current syllable, we first try to match word.
         if (!matchWords(context, newPaths)) {
-            // If we failed to match any length 1 word, add a new empty word
-            // to make lattice connect together.
             SegmentGraphPath vec;
             vec.reserve(3);
             if (auto prevPrev = prevIsSeparator(context.graph_, prevNode)) {
@@ -478,23 +771,23 @@ void WenzhouneseDictionaryPrivate::findMatchesBetween(
         }
     }
 
-    std::move(newPaths.begin(), newPaths.end(),
-              std::back_inserter(currentMatches));
+    for (auto &path : newPaths) {
+        if (!path.triePositions().empty() || !path.layeredPositions().empty()) {
+            currentMatches.push_back(std::move(path));
+        }
+    }
 }
 
 void WenzhouneseDictionaryPrivate::matchNode(
     const WenzhouneseMatchContext &context,
     const SegmentGraphNode &currentNode) const {
     auto &matchedPathsMap = *context.matchedPathsMap_;
-    // Check if the node has been searched already.
     if (matchedPathsMap.count(&currentNode)) {
         return;
     }
     auto &currentMatches = matchedPathsMap[&currentNode];
-    // To create a new start.
     addEmptyMatch(context, currentNode, currentMatches);
 
-    // Iterate all predecessor and search from them.
     for (auto &prevNode : currentNode.prevs()) {
         findMatchesBetween(context, prevNode, currentNode, currentMatches);
     }
@@ -514,9 +807,6 @@ void WenzhouneseDictionary::matchPrefixImpl(
                : WenzhouneseMatchContext{graph, callback, ignore,
                                          localMatchedPaths};
 
-    // A queue to make sure that node with smaller index will be visted first
-    // because we want to make sure every predecessor node are visited before
-    // visit the current node.
     using SegmentGraphNodeQueue =
         std::priority_queue<const SegmentGraphNode *,
                             std::vector<const SegmentGraphNode *>,
@@ -530,7 +820,6 @@ void WenzhouneseDictionary::matchPrefixImpl(
         auto currentNode = q.top();
         q.pop();
 
-        // Push successors into the queue.
         for (auto &node : currentNode->nexts()) {
             q.push(&node);
         }
@@ -539,8 +828,100 @@ void WenzhouneseDictionary::matchPrefixImpl(
     }
 }
 
+static void matchWordsOnLayered(const LayeredDictData &layered,
+                                const char *data, size_t size,
+                                const WenzhouneseMatchCallback &callback) {
+    const size_t nSyls = size / 2;
+    if (nSyls == 0) {
+        return;
+    }
+
+    auto collectForPair = [&](char initial, char final) {
+        std::vector<CandidateChar> chars;
+        if (final != 0) {
+            if (LayeredDictData::isValidSlot(initial, final)) {
+                for (const auto &entry :
+                     layered.syllableChars[LayeredDictData::slotIndex(initial,
+                                                                      final)]) {
+                    chars.push_back(CandidateChar{&entry.hanzi, initial, final,
+                                                  entry.cost});
+                }
+            }
+        } else {
+            for (char test = WenzhouneseEncoder::firstFinal;
+                 test <= WenzhouneseEncoder::lastFinal; test++) {
+                if (WenzhouneseEncoder::isValidInitialFinal(
+                        static_cast<WenzhouneseInitial>(initial),
+                        static_cast<WenzhouneseFinal>(test))) {
+                    for (const auto &entry :
+                         layered.syllableChars[LayeredDictData::slotIndex(
+                             initial, test)]) {
+                        chars.push_back(CandidateChar{&entry.hanzi, initial,
+                                                      test, entry.cost});
+                    }
+                }
+            }
+        }
+        return chars;
+    };
+
+    if (nSyls == 1) {
+        auto chars = collectForPair(data[0], data[1]);
+        for (const auto &ch : chars) {
+            char encoded[2] = {ch.initial, ch.final};
+            if (!callback(std::string_view(encoded, 2), *ch.hanzi, ch.cost)) {
+                return;
+            }
+        }
+        return;
+    }
+
+    if (layered.wordTrie.empty()) {
+        return;
+    }
+
+    std::vector<LayeredTriePosition> states(1);
+    for (size_t s = 0; s < nSyls && !states.empty(); ++s) {
+        auto chars = collectForPair(data[s * 2], data[s * 2 + 1]);
+        std::vector<LayeredTriePosition> nextStates;
+        for (const auto &prev : states) {
+            for (const auto &ch : chars) {
+                uint64_t nextPos = prev.wordPos;
+                auto res = layered.wordTrie.traverse(ch.hanzi->data(),
+                                                     ch.hanzi->size(), nextPos);
+                if (WenzhouneseTrie::isNoPath(res)) {
+                    continue;
+                }
+                if (s + 1 == nSyls) {
+                    if (!WenzhouneseTrie::isNoValue(res)) {
+                        std::string word = prev.word + *ch.hanzi;
+                        std::string encoded = prev.encodedWenzhounese;
+                        encoded.push_back(ch.initial);
+                        encoded.push_back(ch.final);
+                        if (!callback(encoded, word,
+                                      res + prev.accCost + ch.cost)) {
+                            return;
+                        }
+                    }
+                } else {
+                    LayeredTriePosition st;
+                    st.wordPos = nextPos;
+                    st.accCost = prev.accCost + ch.cost;
+                    st.word = prev.word + *ch.hanzi;
+                    st.encodedWenzhounese = prev.encodedWenzhounese;
+                    st.encodedWenzhounese.push_back(ch.initial);
+                    st.encodedWenzhounese.push_back(ch.final);
+                    nextStates.push_back(std::move(st));
+                }
+            }
+        }
+        states = std::move(nextStates);
+    }
+}
+
 void WenzhouneseDictionary::matchWords(
     const char *data, size_t size, WenzhouneseMatchCallback callback) const {
+    FCITX_D();
     if (!WenzhouneseEncoder::isValidUserWenzhounese(data, size)) {
         return;
     }
@@ -550,7 +931,9 @@ void WenzhouneseDictionary::matchWords(
         nodes;
     for (size_t i = 0; i < dictSize(); i++) {
         auto &trie = *this->trie(i);
-        nodes.emplace_back(&trie, 0);
+        if (!trie.empty()) {
+            nodes.emplace_back(&trie, 0);
+        }
     }
     for (size_t i = 0; i <= size && nodes.size(); i++) {
         char current;
@@ -607,14 +990,35 @@ void WenzhouneseDictionary::matchWords(
             },
             node.second);
     }
+
+    for (size_t i = 0; i < dictSize(); i++) {
+        if (const auto *layered = d->layeredDict(i)) {
+            matchWordsOnLayered(*layered, data, size, callback);
+        }
+    }
 }
+
 WenzhouneseDictionary::WenzhouneseDictionary()
     : d_ptr(std::make_unique<WenzhouneseDictionaryPrivate>(this)) {
     addEmptyDict();
     addEmptyDict();
+    d_ptr->ensureLayeredSize(1);
 }
 
 WenzhouneseDictionary::~WenzhouneseDictionary() {}
+
+void WenzhouneseDictionary::setFlags(WenzhouneseFuzzyFlags flags) {
+    FCITX_D();
+    if (d->flags_ != flags) {
+        d->flags_ = flags;
+        emit<WenzhouneseDictionary::dictionaryChanged>(SystemDict);
+    }
+}
+
+WenzhouneseFuzzyFlags WenzhouneseDictionary::flags() const {
+    FCITX_D();
+    return d->flags_;
+}
 
 void WenzhouneseDictionary::load(size_t idx, const char *filename,
                                  WenzhouneseDictFormat format) {
@@ -640,23 +1044,65 @@ void WenzhouneseDictionary::load(size_t idx, std::istream &in,
     emit<WenzhouneseDictionary::dictionaryChanged>(idx);
 }
 
-void WenzhouneseDictionary::loadText(size_t idx, std::istream &in) {
-    DATrie<float> trie;
-
+static void parseCharsStream(std::istream &in, LayeredDictData &layered) {
     std::string buf;
     auto isSpaceCheck = boost::is_any_of(" \n\t\r\v\f");
-    while (!in.eof()) {
-        if (!std::getline(in, buf)) {
-            break;
-        }
-
+    while (std::getline(in, buf)) {
         boost::trim_if(buf, isSpaceCheck);
+        if (buf.empty() || buf[0] == '#') {
+            continue;
+        }
         std::vector<std::string> tokens;
-        boost::split(tokens, buf, isSpaceCheck);
-        if (tokens.size() == 3) {
+        boost::split(tokens, buf, isSpaceCheck, boost::token_compress_on);
+        if (tokens.size() == 2 || tokens.size() == 3) {
+            const std::string &hanzi = tokens[0];
+            const std::string &syllable = tokens[1];
+            const float cost =
+                (tokens.size() == 3) ? std::stof(tokens[2]) : 0.0f;
+            auto encoded = WenzhouneseEncoder::encodeFullWenzhounese(syllable);
+            if (encoded.size() != 2) {
+                throw std::invalid_argument("invalid single syllable: " +
+                                            syllable);
+            }
+            layered.addChar(encoded[0], encoded[1], hanzi, cost);
+        }
+    }
+}
+
+static void parsePhrasesStream(std::istream &in, LayeredDictData &layered) {
+    std::string buf;
+    auto isSpaceCheck = boost::is_any_of(" \n\t\r\v\f");
+    while (std::getline(in, buf)) {
+        boost::trim_if(buf, isSpaceCheck);
+        if (buf.empty() || buf[0] == '#') {
+            continue;
+        }
+        std::vector<std::string> tokens;
+        boost::split(tokens, buf, isSpaceCheck, boost::token_compress_on);
+        if (tokens.size() == 1 || tokens.size() == 2) {
+            const std::string &word = tokens[0];
+            const float cost =
+                (tokens.size() == 2) ? std::stof(tokens[1]) : 0.0f;
+            layered.wordTrie.set(word.data(), word.size(), cost);
+        }
+    }
+}
+
+static void parseExplicitStream(std::istream &in, DATrie<float> &trie) {
+    std::string buf;
+    auto isSpaceCheck = boost::is_any_of(" \n\t\r\v\f");
+    while (std::getline(in, buf)) {
+        boost::trim_if(buf, isSpaceCheck);
+        if (buf.empty() || buf[0] == '#') {
+            continue;
+        }
+        std::vector<std::string> tokens;
+        boost::split(tokens, buf, isSpaceCheck, boost::token_compress_on);
+        if (tokens.size() == 2 || tokens.size() == 3) {
             const std::string &hanzi = tokens[0];
             std::string_view wenzhounese = tokens[1];
-            float prob = std::stof(tokens[2]);
+            const float prob =
+                (tokens.size() == 3) ? std::stof(tokens[2]) : 0.0f;
             auto result =
                 WenzhouneseEncoder::encodeFullWenzhounese(wenzhounese);
             result.push_back(wenzhouneseHanziSep);
@@ -664,11 +1110,187 @@ void WenzhouneseDictionary::loadText(size_t idx, std::istream &in) {
             trie.set(result.data(), result.size(), prob);
         }
     }
+}
+
+void WenzhouneseDictionary::loadLayered(size_t idx, std::istream &charsIn,
+                                        std::istream &phrasesIn,
+                                        std::istream *explicitIn) {
+    FCITX_D();
+    auto layered = std::make_unique<LayeredDictData>();
+    DATrie<float> explicitTrie;
+    parseCharsStream(charsIn, *layered);
+    parsePhrasesStream(phrasesIn, *layered);
+    if (explicitIn) {
+        parseExplicitStream(*explicitIn, explicitTrie);
+    }
+
+    d->ensureLayeredSize(idx);
+    *mutableTrie(idx) = std::move(explicitTrie);
+    d->layeredDicts_[idx] = layered->empty() ? nullptr : std::move(layered);
+    emit<WenzhouneseDictionary::dictionaryChanged>(idx);
+}
+
+void WenzhouneseDictionary::loadLayered(size_t idx, const char *charsFilename,
+                                        const char *phrasesFilename,
+                                        const char *explicitFilename) {
+    std::ifstream charsIn(charsFilename, std::ios::in | std::ios::binary);
+    if (!charsIn) {
+        throw std::ios_base::failure("io fail");
+    }
+    std::ifstream phrasesIn(phrasesFilename, std::ios::in | std::ios::binary);
+    if (!phrasesIn) {
+        throw std::ios_base::failure("io fail");
+    }
+    std::ifstream explicitIn;
+    if (explicitFilename && explicitFilename[0] != '\0') {
+        explicitIn.open(explicitFilename, std::ios::in | std::ios::binary);
+        if (!explicitIn) {
+            throw std::ios_base::failure("io fail");
+        }
+        loadLayered(idx, charsIn, phrasesIn, &explicitIn);
+    } else {
+        loadLayered(idx, charsIn, phrasesIn, nullptr);
+    }
+}
+
+void WenzhouneseDictionary::loadText(size_t idx, std::istream &in) {
+    FCITX_D();
+    DATrie<float> trie;
+    auto layered = std::make_unique<LayeredDictData>();
+
+    enum class Section { Explicit, Chars, Phrases };
+    Section section = Section::Explicit;
+    bool sawLayeredSection = false;
+
+    std::string buf;
+    auto isSpaceCheck = boost::is_any_of(" \n\t\r\v\f");
+    while (std::getline(in, buf)) {
+        boost::trim_if(buf, isSpaceCheck);
+        if (buf.empty()) {
+            continue;
+        }
+        if (buf == "[chars]") {
+            section = Section::Chars;
+            sawLayeredSection = true;
+            continue;
+        }
+        if (buf == "[phrases]") {
+            section = Section::Phrases;
+            sawLayeredSection = true;
+            continue;
+        }
+        if (buf == "[explicit]") {
+            section = Section::Explicit;
+            sawLayeredSection = true;
+            continue;
+        }
+        if (sawLayeredSection && buf[0] == '#') {
+            continue;
+        }
+
+        std::vector<std::string> tokens;
+        boost::split(tokens, buf, isSpaceCheck, boost::token_compress_on);
+        if (section == Section::Chars) {
+            if (tokens.size() == 2 || tokens.size() == 3) {
+                auto encoded =
+                    WenzhouneseEncoder::encodeFullWenzhounese(tokens[1]);
+                if (encoded.size() != 2) {
+                    throw std::invalid_argument("invalid single syllable: " +
+                                                tokens[1]);
+                }
+                const float cost =
+                    (tokens.size() == 3) ? std::stof(tokens[2]) : 0.0f;
+                layered->addChar(encoded[0], encoded[1], tokens[0], cost);
+            }
+        } else if (section == Section::Phrases) {
+            if (tokens.size() == 1 || tokens.size() == 2) {
+                const float cost =
+                    (tokens.size() == 2) ? std::stof(tokens[1]) : 0.0f;
+                layered->wordTrie.set(tokens[0].data(), tokens[0].size(), cost);
+            }
+        } else {
+            if (tokens.size() == 3) {
+                const std::string &hanzi = tokens[0];
+                std::string_view wenzhounese = tokens[1];
+                float prob = std::stof(tokens[2]);
+                auto result =
+                    WenzhouneseEncoder::encodeFullWenzhounese(wenzhounese);
+                result.push_back(wenzhouneseHanziSep);
+                result.insert(result.end(), hanzi.begin(), hanzi.end());
+                trie.set(result.data(), result.size(), prob);
+            }
+        }
+    }
+
+    d->ensureLayeredSize(idx);
     *mutableTrie(idx) = std::move(trie);
+    d->layeredDicts_[idx] =
+        (sawLayeredSection && !layered->empty()) ? std::move(layered) : nullptr;
+}
+
+static void saveLayeredPayload(const LayeredDictData &layered,
+                               std::ostream &out) {
+    uint32_t charCount = 0;
+    for (const auto &bucket : layered.syllableChars) {
+        charCount += static_cast<uint32_t>(bucket.size());
+    }
+    throw_if_io_fail(marshall(out, charCount));
+    for (char initial = WenzhouneseEncoder::firstInitial;
+         initial <= WenzhouneseEncoder::lastInitial; ++initial) {
+        for (char final = WenzhouneseEncoder::firstFinal;
+             final <= WenzhouneseEncoder::lastFinal; ++final) {
+            const auto &bucket =
+                layered
+                    .syllableChars[LayeredDictData::slotIndex(initial, final)];
+            for (const auto &entry : bucket) {
+                if (entry.hanzi.size() > std::numeric_limits<uint16_t>::max()) {
+                    throw std::invalid_argument("character entry too long");
+                }
+                const uint32_t header =
+                    (static_cast<uint32_t>(static_cast<uint8_t>(initial))
+                     << 24) |
+                    (static_cast<uint32_t>(static_cast<uint8_t>(final)) << 16) |
+                    static_cast<uint32_t>(entry.hanzi.size());
+                throw_if_io_fail(marshall(out, header));
+                throw_if_io_fail(marshall(out, entry.cost));
+                throw_if_io_fail(out.write(
+                    entry.hanzi.data(),
+                    static_cast<std::streamsize>(entry.hanzi.size())));
+            }
+        }
+    }
+    const_cast<WenzhouneseTrie &>(layered.wordTrie).save(out);
+}
+
+static std::unique_ptr<LayeredDictData> loadLayeredPayload(std::istream &in) {
+    auto layered = std::make_unique<LayeredDictData>();
+    uint32_t charCount = 0;
+    throw_if_io_fail(unmarshall(in, charCount));
+    std::string hanzi;
+    for (uint32_t i = 0; i < charCount; ++i) {
+        uint32_t header = 0;
+        float cost = 0.0f;
+        throw_if_io_fail(unmarshall(in, header));
+        throw_if_io_fail(unmarshall(in, cost));
+        const uint8_t initByte = static_cast<uint8_t>((header >> 24) & 0xffu);
+        const uint8_t finalByte = static_cast<uint8_t>((header >> 16) & 0xffu);
+        const uint16_t len = static_cast<uint16_t>(header & 0xffffu);
+        hanzi.resize(len);
+        if (len > 0) {
+            throw_if_io_fail(
+                in.read(hanzi.data(), static_cast<std::streamsize>(len)));
+        }
+        layered->addChar(static_cast<char>(initByte),
+                         static_cast<char>(finalByte), hanzi, cost);
+    }
+    layered->wordTrie.load(in);
+    return layered;
 }
 
 void WenzhouneseDictionary::loadBinary(size_t idx, std::istream &in) {
+    FCITX_D();
     DATrie<float> trie;
+    std::unique_ptr<LayeredDictData> layered;
     uint32_t magic;
     uint32_t version;
     throw_if_io_fail(unmarshall(in, magic));
@@ -680,6 +1302,19 @@ void WenzhouneseDictionary::loadBinary(size_t idx, std::istream &in) {
     case 0x1:
         trie.load(in);
         break;
+    case wenzhouneseBinaryFormatVersion2: {
+        boost::iostreams::filtering_istreambuf compressBuf;
+        compressBuf.push(ZSTDDecompressor());
+        compressBuf.push(in);
+        std::istream compressIn(&compressBuf);
+
+        trie.load(compressIn);
+        compressIn.peek();
+        if (compressIn.bad()) {
+            throw std::invalid_argument("Failed to load dict data");
+        }
+        break;
+    }
     case wenzhouneseBinaryFormatVersion: {
         boost::iostreams::filtering_istreambuf compressBuf;
         compressBuf.push(ZSTDDecompressor());
@@ -687,8 +1322,11 @@ void WenzhouneseDictionary::loadBinary(size_t idx, std::istream &in) {
         std::istream compressIn(&compressBuf);
 
         trie.load(compressIn);
-        // We don't want to read any data, but only trigger the zstd footer
-        // handling, which validates CRC.
+        uint32_t hasLayered = 0;
+        throw_if_io_fail(unmarshall(compressIn, hasLayered));
+        if (hasLayered) {
+            layered = loadLayeredPayload(compressIn);
+        }
         compressIn.peek();
         if (compressIn.bad()) {
             throw std::invalid_argument("Failed to load dict data");
@@ -698,7 +1336,9 @@ void WenzhouneseDictionary::loadBinary(size_t idx, std::istream &in) {
     default:
         throw std::invalid_argument("Invalid wenzhounese version.");
     }
+    d->ensureLayeredSize(idx);
     *mutableTrie(idx) = std::move(trie);
+    d->layeredDicts_[idx] = std::move(layered);
 }
 
 void WenzhouneseDictionary::save(size_t idx, const char *filename,
@@ -712,6 +1352,7 @@ void WenzhouneseDictionary::save(size_t idx, const char *filename,
 
 void WenzhouneseDictionary::save(size_t idx, std::ostream &out,
                                  WenzhouneseDictFormat format) {
+    FCITX_D();
     switch (format) {
     case WenzhouneseDictFormat::Text:
         saveText(idx, out);
@@ -725,6 +1366,12 @@ void WenzhouneseDictionary::save(size_t idx, std::ostream &out,
         compressBuf.push(out);
         std::ostream compressOut(&compressBuf);
         mutableTrie(idx)->save(compressOut);
+        const auto *layered = d->layeredDict(idx);
+        const uint32_t hasLayered = (layered && !layered->empty()) ? 1u : 0u;
+        throw_if_io_fail(marshall(compressOut, hasLayered));
+        if (hasLayered) {
+            saveLayeredPayload(*layered, compressOut);
+        }
         break;
     }
     default:
@@ -733,12 +1380,48 @@ void WenzhouneseDictionary::save(size_t idx, std::ostream &out,
 }
 
 void WenzhouneseDictionary::saveText(size_t idx, std::ostream &out) {
+    FCITX_D();
     std::string buf;
     std::ios state(nullptr);
     state.copyfmt(out);
+
+    const auto *layered = d->layeredDict(idx);
+    const bool hasLayered = layered && !layered->empty();
+    if (hasLayered) {
+        out << "[chars]\n";
+        for (char initial = WenzhouneseEncoder::firstInitial;
+             initial <= WenzhouneseEncoder::lastInitial; ++initial) {
+            for (char final = WenzhouneseEncoder::firstFinal;
+                 final <= WenzhouneseEncoder::lastFinal; ++final) {
+                const auto &bucket =
+                    layered->syllableChars[LayeredDictData::slotIndex(initial,
+                                                                      final)];
+                if (bucket.empty()) {
+                    continue;
+                }
+                char encoded[2] = {initial, final};
+                const auto syllable =
+                    WenzhouneseEncoder::decodeFullWenzhounese(encoded, 2);
+                for (const auto &entry : bucket) {
+                    out << entry.hanzi << " " << syllable << " "
+                        << std::setprecision(16) << entry.cost << "\n";
+                }
+            }
+        }
+        out << "[phrases]\n";
+        layered->wordTrie.foreach(
+            [&layered, &buf, &out](float value, size_t len,
+                                   WenzhouneseTrie::position_type pos) {
+                layered->wordTrie.suffix(buf, len, pos);
+                out << buf << " " << std::setprecision(16) << value << "\n";
+                return true;
+            });
+        out << "[explicit]\n";
+    }
+
     auto &trie = *this->trie(idx);
-    trie.foreach([this, &trie, &buf, &out](float value, size_t _len,
-                                           WenzhouneseTrie::position_type pos) {
+    trie.foreach([&trie, &buf, &out](float value, size_t _len,
+                                     WenzhouneseTrie::position_type pos) {
         trie.suffix(buf, _len, pos);
         // Initial/final codes can contain the separator byte. Search backward
         // from the text word to find the boundary after the encoded syllables.

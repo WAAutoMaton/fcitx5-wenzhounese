@@ -188,6 +188,6 @@ $plugin = (Resolve-Path ./build/windows/package).Path.Replace('\', '/')
 
 ## 鸣谢
 
-项目中使用的字典文件来自 libpinyin, libime-jyutping, 和 [rime-wenzhounese](https://github.com/ZWolken/rime-wenzhounese)，并使用 GPLv3+ 协议发布。
+项目中使用的字词表来自 [rime-wenzhounese](https://github.com/ZWolken/rime-wenzhounese) 与 libime 现代汉语数据，采用分层结构存放于 `data/chars.txt`（单字字音表）、`data/phrases.txt`（温州话专有词与现代汉语繁体高频短词）和 `data/phrases_explicit.txt`（特读与固定读音词表），运行时按汉字词表与音节表动态联查。
 
-语言模型沿用上游数据，源码文件为 `data/wenzhounese.arpa`。
+语言模型 `data/wenzhounese.arpa` 基于 libime 现代汉语语料转换为规范繁体并融合温州话专有词汇构建。

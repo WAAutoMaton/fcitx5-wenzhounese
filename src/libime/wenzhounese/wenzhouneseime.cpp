@@ -8,6 +8,7 @@
 #include "wenzhouneseime.h"
 #include "libime/core/userlanguagemodel.h"
 #include "wenzhounesedecoder.h"
+#include "wenzhounesedictionary.h"
 
 namespace libime {
 namespace wenzhounese {
@@ -28,6 +29,7 @@ public:
     std::unique_ptr<UserLanguageModel> model_;
     std::unique_ptr<WenzhouneseDecoder> decoder_;
     bool innerSegment_ = true;
+    WenzhouneseFuzzyFlags fuzzyFlags_ = WenzhouneseFuzzyFlag::None;
     size_t nbest_ = 1;
     size_t beamSize_ = Decoder::beamSizeDefault;
     size_t frameSize_ = Decoder::frameSizeDefault;
@@ -51,6 +53,22 @@ void WenzhouneseIME::setInnerSegment(bool inner) {
     FCITX_D();
     d->innerSegment_ = inner;
     emit<WenzhouneseIME::optionChanged>();
+}
+
+WenzhouneseFuzzyFlags WenzhouneseIME::fuzzyFlags() const {
+    FCITX_D();
+    return d->fuzzyFlags_;
+}
+
+void WenzhouneseIME::setFuzzyFlags(WenzhouneseFuzzyFlags flags) {
+    FCITX_D();
+    if (d->fuzzyFlags_ != flags) {
+        d->fuzzyFlags_ = flags;
+        if (d->dict_) {
+            d->dict_->setFlags(flags);
+        }
+        emit<WenzhouneseIME::optionChanged>();
+    }
 }
 
 WenzhouneseDictionary *WenzhouneseIME::dict() {

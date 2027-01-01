@@ -241,7 +241,8 @@ void WenzhouneseContext::update() {
             }
         }
         SegmentGraph newGraph = WenzhouneseEncoder::parseUserWenzhounese(
-            userInput().substr(start), d->ime_->innerSegment());
+            userInput().substr(start), d->ime_->innerSegment(),
+            d->ime_->fuzzyFlags());
         d->segs_.merge(
             newGraph,
             [d](const std::unordered_set<const SegmentGraphNode *> &nodes) {

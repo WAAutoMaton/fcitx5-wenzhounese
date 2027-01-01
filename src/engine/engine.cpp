@@ -222,7 +222,6 @@ int englishNess(const std::string &input) {
     auto pys = stringutils::split(input, " ");
     constexpr int fullWeight = -2;
     constexpr int shortWeight = 3;
-    constexpr int invalidWeight = 6;
     int weight = 0;
     for (auto iter = pys.begin(), end = pys.end(); iter != end; ++iter) {
         if (*iter == "ng") {
@@ -232,9 +231,7 @@ int englishNess(const std::string &input) {
             if (firstChr == '\'') {
                 return 0;
             }
-            if (firstChr == 'i' || firstChr == 'u' || firstChr == 'v') {
-                weight += invalidWeight;
-            } else if (iter->size() <= 2) {
+            if (iter->size() <= 2) {
                 weight += shortWeight;
             } else if (iter->find_first_of("aeiou") != std::string::npos) {
                 weight += fullWeight;
@@ -494,6 +491,15 @@ void WenzhouneseEngine::reloadConfig() {
 void WenzhouneseEngine::populateConfig() {
     ime_->setNBest(*config_.nbest);
     ime_->setInnerSegment(*config_.inner);
+    libime::wenzhounese::WenzhouneseFuzzyFlags flags =
+        libime::wenzhounese::WenzhouneseFuzzyFlag::None;
+    if (*config_.compatibleSpelling2004) {
+        flags |= libime::wenzhounese::WenzhouneseFuzzyFlag::Spelling2004;
+    }
+    if (*config_.fuzzyVoicedInitials) {
+        flags |= libime::wenzhounese::WenzhouneseFuzzyFlag::VoicedInitials;
+    }
+    ime_->setFuzzyFlags(flags);
 }
 void WenzhouneseEngine::activate(const fcitx::InputMethodEntry &,
                                  fcitx::InputContextEvent &event) {
@@ -610,15 +616,6 @@ void WenzhouneseEngine::keyEvent(const InputMethodEntry &entry,
 
     if (event.key().isLAZ() ||
         (event.key().check(FcitxKey_apostrophe) && state->context_.size())) {
-        // first v, use it to trigger quickphrase
-        if (quickphrase() && event.key().check(FcitxKey_v) &&
-            !state->context_.size()) {
-
-            quickphrase()->call<IQuickPhrase::trigger>(
-                inputContext, "", "v", "", "", Key(FcitxKey_None));
-            event.filterAndAccept();
-            return;
-        }
         state->context_.type(Key::keySymToUTF8(event.key().sym()));
         event.filterAndAccept();
     } else if (state->context_.size()) {

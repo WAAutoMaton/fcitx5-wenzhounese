@@ -74,7 +74,14 @@ FCITX_CONFIGURATION(
                                     "Number of Sentence", 2,
                                     IntConstrain(1, 3)};
     Option<bool> inner{this, "InnerSegment",
-                       "Use Inner Segment Wenzhounese Settings", true};);
+                       "Use Inner Segment Wenzhounese Settings", true};
+    Option<bool> compatibleSpelling2004{
+        this, "CompatibleSpelling2004",
+        _("Accept 2004 Shen romanization aliases (ie/ov/uo/w)"), true};
+    Option<bool> fuzzyVoicedInitials{
+        this, "FuzzyVoicedInitials",
+        _("Fuzzy match voiced initials with unvoiced keys (bb->b, dd->d, ...)"),
+        false};);
 
 class WenzhouneseState;
 class EventSourceTime;

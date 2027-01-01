@@ -6,9 +6,12 @@
  */
 #include "wenzhouneseencoder.h"
 #include "wenzhounesedata.h"
+#include <algorithm>
+#include <array>
 #include <boost/algorithm/string.hpp>
 #include <boost/bimap.hpp>
 #include <queue>
+#include <unordered_map>
 
 namespace libime {
 namespace wenzhounese {
@@ -58,124 +61,301 @@ static const auto finalMap = makeBimap<WenzhouneseFinal, std::string>({
     {WenzhouneseFinal::Zero, ""},
 });
 
-static const int maxWenzhouneseLength = 6;
+namespace {
 
-template <typename Iter>
-std::pair<std::string_view, bool> longestMatch(Iter iter, Iter end) {
-    if (std::distance(iter, end) > maxWenzhouneseLength) {
-        end = iter + maxWenzhouneseLength;
-    }
-    auto range = std::string_view(&*iter, std::distance(iter, end));
-    auto &map = getWenzhouneseMap();
-    for (; range.size(); range.remove_suffix(1)) {
-        auto iterPair = map.equal_range(range);
-        if (iterPair.first != iterPair.second) {
-            // Treat m/ng as initials so partial input can match any final.
-            return std::make_pair(range, (range != "m" && range != "ng"));
+constexpr size_t maxWenzhouneseLength = 6;
+
+// Maps 2004 Shen romanization aliases (ie/ov/uo/w*) to canonical 2013
+// syllables. Only non-overlapping aliases are registered.
+const std::unordered_map<std::string, WenzhouneseSyllable> &
+getSpelling2004Map() {
+    static const auto aliasMap = []() {
+        std::unordered_map<std::string, WenzhouneseSyllable> result;
+        const auto &canonical = getWenzhouneseMap();
+        for (const auto &entry : canonical) {
+            if (entry.fuzzy()) {
+                continue;
+            }
+            std::string alias = entry.wenzhounese();
+            bool changed = false;
+            if (entry.initial() == WenzhouneseInitial::V && !alias.empty() &&
+                alias[0] == 'v') {
+                alias[0] = 'w';
+                changed = true;
+            }
+            if (entry.final() == WenzhouneseFinal::IAE && alias.size() >= 3 &&
+                alias.compare(alias.size() - 3, 3, "iae") == 0) {
+                alias.replace(alias.size() - 3, 3, "ie");
+                changed = true;
+            } else if (entry.final() == WenzhouneseFinal::OEV &&
+                       alias.size() >= 3 &&
+                       alias.compare(alias.size() - 3, 3, "oev") == 0) {
+                alias.replace(alias.size() - 3, 3, "ov");
+                changed = true;
+            } else if (entry.final() == WenzhouneseFinal::UIO &&
+                       alias.size() >= 3 &&
+                       alias.compare(alias.size() - 3, 3, "uio") == 0) {
+                alias.replace(alias.size() - 3, 3, "uo");
+                changed = true;
+            }
+            if (changed && canonical.find(alias) == canonical.end()) {
+                result.emplace(
+                    std::move(alias),
+                    WenzhouneseSyllable{entry.initial(), entry.final()});
+            }
         }
-        if (range.size() <= 2) {
-            auto iter = initialMap.right.find(std::string{range});
-            if (iter != initialMap.right.end()) {
-                return std::make_pair(range, false);
+        return result;
+    }();
+    return aliasMap;
+}
+
+struct SyllableTrieNode {
+    std::array<int, 26> next;
+    bool isCanonicalFull = false;
+    bool is2004Full = false;
+    bool isCanonicalInitial = false;
+    bool is2004Initial = false;
+
+    SyllableTrieNode() { next.fill(-1); }
+};
+
+class SyllableTrie {
+public:
+    SyllableTrie() {
+        nodes_.emplace_back();
+        for (const auto &entry : getWenzhouneseMap()) {
+            if (!entry.fuzzy()) {
+                insert(entry.wenzhounese()).isCanonicalFull = true;
+            }
+        }
+        for (const auto &[alias, _] : getSpelling2004Map()) {
+            insert(alias).is2004Full = true;
+        }
+        for (const auto &pair : initialMap.left) {
+            if (!pair.second.empty()) {
+                insert(pair.second).isCanonicalInitial = true;
+            }
+        }
+        insert("w").is2004Initial = true;
+    }
+
+    void matchAt(std::string_view input, size_t pos,
+                 WenzhouneseFuzzyFlags flags, std::vector<size_t> &fullLens,
+                 std::vector<size_t> &initLens) const {
+        fullLens.clear();
+        initLens.clear();
+        const bool allow2004 = flags.test(WenzhouneseFuzzyFlag::Spelling2004);
+        int cur = 0;
+        const size_t limit = std::min(input.size(), pos + maxWenzhouneseLength);
+        for (size_t i = pos; i < limit; ++i) {
+            const char ch = input[i];
+            if (ch < 'a' || ch > 'z') {
+                break;
+            }
+            const int nxt = nodes_[cur].next[static_cast<size_t>(ch - 'a')];
+            if (nxt < 0) {
+                break;
+            }
+            cur = nxt;
+            const size_t len = i - pos + 1;
+            const auto &node = nodes_[cur];
+            if (node.isCanonicalFull || (allow2004 && node.is2004Full)) {
+                fullLens.push_back(len);
+            }
+            if (node.isCanonicalInitial || (allow2004 && node.is2004Initial)) {
+                initLens.push_back(len);
             }
         }
     }
 
-    if (!range.size()) {
-        range = std::string_view(&*iter, 1);
+private:
+    SyllableTrieNode &insert(std::string_view str) {
+        int cur = 0;
+        for (char ch : str) {
+            if (ch < 'a' || ch > 'z') {
+                return nodes_[0];
+            }
+            const size_t idx = static_cast<size_t>(ch - 'a');
+            if (nodes_[cur].next[idx] < 0) {
+                nodes_[cur].next[idx] = static_cast<int>(nodes_.size());
+                nodes_.emplace_back();
+            }
+            cur = nodes_[cur].next[idx];
+        }
+        return nodes_[cur];
     }
 
-    return std::make_pair(range, false);
+    std::vector<SyllableTrieNode> nodes_;
+};
+
+const SyllableTrie &getSyllableTrie() {
+    static const SyllableTrie trie;
+    return trie;
 }
+
+WenzhouneseInitial voicedCounterpart(WenzhouneseInitial initial) {
+    switch (initial) {
+    case WenzhouneseInitial::B:
+        return WenzhouneseInitial::BB;
+    case WenzhouneseInitial::D:
+        return WenzhouneseInitial::DD;
+    case WenzhouneseInitial::G:
+        return WenzhouneseInitial::GG;
+    case WenzhouneseInitial::J:
+        return WenzhouneseInitial::JJ;
+    case WenzhouneseInitial::Z:
+        return WenzhouneseInitial::ZZ;
+    case WenzhouneseInitial::S:
+        return WenzhouneseInitial::SS;
+    case WenzhouneseInitial::X:
+        return WenzhouneseInitial::XX;
+    case WenzhouneseInitial::H:
+        return WenzhouneseInitial::HH;
+    default:
+        return WenzhouneseInitial::Invalid;
+    }
+}
+
+void addMatchedSyllable(MatchedWenzhouneseSyllables &syls,
+                        WenzhouneseInitial initial, WenzhouneseFinal final,
+                        bool fuzzy) {
+    auto iter =
+        std::find_if(syls.begin(), syls.end(),
+                     [initial](const auto &p) { return p.first == initial; });
+    if (iter == syls.end()) {
+        syls.emplace_back(std::piecewise_construct,
+                          std::forward_as_tuple(initial),
+                          std::forward_as_tuple());
+        iter = std::prev(syls.end());
+    }
+    auto &finals = iter->second;
+    auto fIter =
+        std::find_if(finals.begin(), finals.end(),
+                     [final](const auto &p) { return p.first == final; });
+    if (fIter == finals.end()) {
+        finals.emplace_back(final, fuzzy);
+    } else if (!fuzzy) {
+        fIter->second = false;
+    }
+}
+
+void addWithFuzzy(MatchedWenzhouneseSyllables &syls, WenzhouneseSyllable syl,
+                  WenzhouneseFuzzyFlags flags, bool baseFuzzy = false) {
+    addMatchedSyllable(syls, syl.initial(), syl.final(), baseFuzzy);
+    if (flags.test(WenzhouneseFuzzyFlag::VoicedInitials)) {
+        auto voiced = voicedCounterpart(syl.initial());
+        if (voiced != WenzhouneseInitial::Invalid &&
+            (syl.final() == WenzhouneseFinal::Invalid ||
+             WenzhouneseEncoder::isValidInitialFinal(voiced, syl.final()))) {
+            addMatchedSyllable(syls, voiced, syl.final(), true);
+        }
+    }
+}
+
+} // namespace
 
 std::string WenzhouneseSyllable::toString() const {
     return WenzhouneseEncoder::initialToString(initial_) +
            WenzhouneseEncoder::finalToString(final_);
 }
 
-SegmentGraph
-WenzhouneseEncoder::parseUserWenzhounese(std::string userWenzhounese,
-                                         bool inner) {
+SegmentGraph WenzhouneseEncoder::parseUserWenzhounese(
+    std::string userWenzhounese, bool inner, WenzhouneseFuzzyFlags flags) {
     SegmentGraph result(std::move(userWenzhounese));
     const auto &wenzhounese = result.data();
-    auto end = wenzhounese.end();
+    const auto &trie = getSyllableTrie();
     std::priority_queue<size_t, std::vector<size_t>, std::greater<size_t>> q;
+    std::vector<size_t> fullLens;
+    std::vector<size_t> initLens;
+    std::vector<size_t> nextFullLens;
+    std::vector<size_t> nextInitLens;
     q.push(0);
-    while (q.size()) {
+
+    while (!q.empty()) {
         size_t top;
         do {
             top = q.top();
             q.pop();
-        } while (q.size() && q.top() == top);
+        } while (!q.empty() && q.top() == top);
         if (top >= wenzhounese.size()) {
             continue;
         }
-        auto iter = std::next(wenzhounese.begin(), top);
-        if (*iter == '\'') {
-            while (*iter == '\'' && iter != wenzhounese.end()) {
-                iter++;
+        if (wenzhounese[top] == '\'') {
+            size_t next = top;
+            while (next < wenzhounese.size() && wenzhounese[next] == '\'') {
+                ++next;
             }
-            auto next = std::distance(wenzhounese.begin(), iter);
             result.addNext(top, next);
-            if (static_cast<size_t>(next) < wenzhounese.size()) {
+            if (next < wenzhounese.size()) {
                 q.push(next);
             }
             continue;
         }
-        std::string_view str;
-        bool isCompleteWenzhounese;
-        std::tie(str, isCompleteWenzhounese) = longestMatch(iter, end);
 
-        // An incomplete syllable has no alternative segmentation.
-        if (!isCompleteWenzhounese) {
-            result.addNext(top, top + str.size());
-            q.push(top + str.size());
-        } else {
-            // A trailing g, i, u or v may begin the next Wenzhounese
-            // syllable. Try both boundaries unless a separator fixes it.
-            auto &map = getWenzhouneseMap();
-            std::array<size_t, 2> nextSize;
-            size_t nNextSize = 0;
-            if (str.size() > 1 && top + str.size() < wenzhounese.size() &&
-                wenzhounese[top + str.size()] != '\'' &&
-                (str.back() == 'g' || str.back() == 'i' || str.back() == 'u' ||
-                 str.back() == 'v') &&
-                map.find(str.substr(0, str.size() - 1)) != map.end()) {
-                // Compare the following syllable at each possible boundary.
-                auto nextMatch = longestMatch(iter + str.size(), end);
-                auto nextMatchAlt = longestMatch(iter + str.size() - 1, end);
-                auto matchSize = str.size() + nextMatch.first.size();
-                auto matchSizeAlt = str.size() - 1 + nextMatchAlt.first.size();
-                if (std::make_pair(matchSize, nextMatch.second) >=
-                    std::make_pair(matchSizeAlt, nextMatchAlt.second)) {
-                    result.addNext(top, top + str.size());
-                    q.push(top + str.size());
-                    nextSize[nNextSize++] = str.size();
-                }
-                if (std::make_pair(matchSize, nextMatch.second) <=
-                    std::make_pair(matchSizeAlt, nextMatchAlt.second)) {
-                    result.addNext(top, top + str.size() - 1);
-                    q.push(top + str.size() - 1);
-                    nextSize[nNextSize++] = str.size() - 1;
-                }
-            } else {
-                result.addNext(top, top + str.size());
-                q.push(top + str.size());
-                nextSize[nNextSize++] = str.size();
+        trie.matchAt(wenzhounese, top, flags, fullLens, initLens);
+
+        if (!inner) {
+            size_t step = 1;
+            if (!fullLens.empty()) {
+                step = fullLens.back();
+            } else if (!initLens.empty()) {
+                step = initLens.back();
             }
+            result.addNext(top, top + step);
+            q.push(top + step);
+            continue;
+        }
 
-            for (size_t i = 0; i < nNextSize; i++) {
-                if (nextSize[i] >= 4 && inner) {
-                    auto &innerSegments = getInnerSegment();
-                    auto iter = innerSegments.find(
-                        std::string{str.substr(0, nextSize[i])});
-                    if (iter != innerSegments.end()) {
-                        result.addNext(top, top + iter->second.first.size());
-                        result.addNext(top + iter->second.first.size(),
-                                       top + nextSize[i]);
+        bool addedAny = false;
+        auto pushEdge = [&](size_t len) {
+            result.addNext(top, top + len);
+            q.push(top + len);
+            addedAny = true;
+        };
+
+        // Add all valid full-syllable segmentations from this position so the
+        // language model resolves internal and cross-syllable ambiguities
+        // (e.g. bang vs ba'ng, banga vs ba'nga, bboe vs bbo'e).
+        for (size_t len : fullLens) {
+            pushEdge(len);
+        }
+
+        // Handle initial-only abbreviations (e.g. "nyh", "bb", "b'a").
+        if (fullLens.empty()) {
+            if (!initLens.empty()) {
+                const size_t longestInit = initLens.back();
+                pushEdge(longestInit);
+                // If a 2-letter initial (e.g. "ny") also has a 1-letter prefix
+                // initial ("n") and the remaining suffix starts a valid
+                // syllable, allow the 1-letter split as well.
+                if (initLens.size() > 1 && longestInit == 2 &&
+                    top + 1 < wenzhounese.size()) {
+                    trie.matchAt(wenzhounese, top + 1, flags, nextFullLens,
+                                 nextInitLens);
+                    if (!nextFullLens.empty()) {
+                        pushEdge(initLens.front());
                     }
                 }
             }
+        } else {
+            // Also allow an initial-only edge when it ends at input end or
+            // before an explicit apostrophe separator (e.g. "n'he" or trailing
+            // "bb").
+            for (size_t len : initLens) {
+                if (std::find(fullLens.begin(), fullLens.end(), len) !=
+                    fullLens.end()) {
+                    continue;
+                }
+                const size_t nextPos = top + len;
+                if (nextPos == wenzhounese.size() ||
+                    wenzhounese[nextPos] == '\'') {
+                    pushEdge(len);
+                }
+            }
+        }
+
+        if (!addedAny) {
+            pushEdge(1);
         }
     }
     return result;
@@ -197,7 +377,7 @@ WenzhouneseEncoder::encodeOneUserWenzhounese(std::string wenzhounese) {
             continue;
         }
         auto syls = stringToSyllables(seg);
-        if (!syls.size()) {
+        if (syls.empty()) {
             return {};
         }
         result.push_back(static_cast<char>(syls[0].first));
@@ -303,65 +483,41 @@ bool WenzhouneseEncoder::isValidInitialFinal(WenzhouneseInitial initial,
     return false;
 }
 
-static void
-getFuzzy(std::vector<std::pair<WenzhouneseInitial,
-                               std::vector<std::pair<WenzhouneseFinal, bool>>>>
-             &syls,
-         WenzhouneseSyllable syl) {
-    WenzhouneseInitial initials[2] = {syl.initial(),
-                                      WenzhouneseInitial::Invalid};
-    WenzhouneseFinal finals[2] = {syl.final(), WenzhouneseFinal::Invalid};
-    int initialSize = 1;
-    int finalSize = 1;
-
-    for (int i = 0; i < initialSize; i++) {
-        for (int j = 0; j < finalSize; j++) {
-            auto initial = initials[i];
-            auto final = finals[j];
-            if ((i == 0 && j == 0) || final == WenzhouneseFinal::Invalid ||
-                WenzhouneseEncoder::isValidInitialFinal(initial, final)) {
-                auto iter = std::find_if(
-                    syls.begin(), syls.end(),
-                    [initial](const auto &p) { return p.first == initial; });
-                if (iter == syls.end()) {
-                    syls.emplace_back(std::piecewise_construct,
-                                      std::forward_as_tuple(initial),
-                                      std::forward_as_tuple());
-                    iter = std::prev(syls.end());
-                }
-                auto &finals = iter->second;
-                if (std::find_if(finals.begin(), finals.end(),
-                                 [final](auto &p) {
-                                     return p.first == final;
-                                 }) == finals.end()) {
-                    finals.emplace_back(final, i > 0 || j > 0);
-                }
-            }
-        }
-    }
-}
-
 MatchedWenzhouneseSyllables
-WenzhouneseEncoder::stringToSyllables(std::string_view wenzhounese) {
-    std::vector<std::pair<WenzhouneseInitial,
-                          std::vector<std::pair<WenzhouneseFinal, bool>>>>
-        result;
-    auto &map = getWenzhouneseMap();
-    // Use an unspecified final for m/ng so these initials match all finals.
+WenzhouneseEncoder::stringToSyllables(std::string_view wenzhounese,
+                                      WenzhouneseFuzzyFlags flags) {
+    MatchedWenzhouneseSyllables result;
+    const auto &map = getWenzhouneseMap();
+
+    // Use an unspecified final for m/ng so these initials match standalone
+    // Zero final first and any non-Zero final with a fuzzy penalty.
     if (wenzhounese != "m" && wenzhounese != "ng") {
         auto iterPair = map.equal_range(wenzhounese);
-        for (auto &item :
+        for (const auto &item :
              boost::make_iterator_range(iterPair.first, iterPair.second)) {
-            getFuzzy(result, {item.initial(), item.final()});
+            addWithFuzzy(result, {item.initial(), item.final()}, flags,
+                         item.fuzzy());
+        }
+        if (flags.test(WenzhouneseFuzzyFlag::Spelling2004)) {
+            const auto &map2004 = getSpelling2004Map();
+            auto iter2004 = map2004.find(std::string{wenzhounese});
+            if (iter2004 != map2004.end()) {
+                addWithFuzzy(result, iter2004->second, flags, false);
+            }
         }
     }
 
     auto iter = initialMap.right.find(std::string{wenzhounese});
     if (initialMap.right.end() != iter) {
-        getFuzzy(result, {iter->second, WenzhouneseFinal::Invalid});
+        addWithFuzzy(result, {iter->second, WenzhouneseFinal::Invalid}, flags,
+                     false);
+    } else if (flags.test(WenzhouneseFuzzyFlag::Spelling2004) &&
+               wenzhounese == "w") {
+        addWithFuzzy(result, {WenzhouneseInitial::V, WenzhouneseFinal::Invalid},
+                     flags, false);
     }
 
-    if (result.size() == 0) {
+    if (result.empty()) {
         result.emplace_back(
             std::piecewise_construct,
             std::forward_as_tuple(WenzhouneseInitial::Invalid),

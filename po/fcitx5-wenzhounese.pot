@@ -70,3 +70,11 @@ msgstr ""
 #: src/engine/engine.h:39
 msgid "Fix embedded preedit cursor at the beginning of the preedit"
 msgstr ""
+
+#: src/engine/engine.h:76
+msgid "Accept 2004 Shen romanization aliases (ie/ov/uo/w)"
+msgstr ""
+
+#: src/engine/engine.h:79
+msgid "Fuzzy match voiced initials with unvoiced keys (bb->b, dd->d, ...)"
+msgstr ""

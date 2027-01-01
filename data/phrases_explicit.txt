@@ -1,0 +1,13 @@
+何乜 a'nyi 0.8
+何乜 gga'nyi 0.8
+做下 zo'ho 0.5
+在彀 ssii'gau 0.8
+在犼 ssii'hau 0.8
+妝樣 juio'yi 0.5
+昨日 sso'yi 0.5
+普通話 pu'tong'hho 0.5
+溫州 uang'jeu 0.6
+溫州人 uang'jeu'nang 0.6
+溫州話 uang'jeu'hho 0.8
+訾恁妝 zii'na'juio 0.5
+訾恁妝 zii'nang'juio 0.5

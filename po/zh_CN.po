@@ -76,3 +76,11 @@ msgstr "预编辑模式"
 #: src/engine/engine.h:39
 msgid "Fix embedded preedit cursor at the beginning of the preedit"
 msgstr "将嵌入预编辑文本的光标固定在开头"
+
+#: src/engine/engine.h:76
+msgid "Accept 2004 Shen romanization aliases (ie/ov/uo/w)"
+msgstr "兼容 2004 版沈氏拼音拼写（ie/ov/uo/w）"
+
+#: src/engine/engine.h:79
+msgid "Fuzzy match voiced initials with unvoiced keys (bb->b, dd->d, ...)"
+msgstr "浊声母模糊音（使用清声母键匹配 bb/dd/gg/jj/zz/ss/xx/hh）"

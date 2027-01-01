@@ -14,31 +14,31 @@
 #include <libime/wenzhounese/wenzhounesedictionary.h>
 #include <libime/wenzhounese/wenzhounesematchstate.h>
 #include <memory>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace libime {
 
 namespace wenzhounese {
 
+struct LayeredDictData;
+
 using WenzhouneseTriePosition = std::pair<uint64_t, size_t>;
 using WenzhouneseTriePositions = std::vector<WenzhouneseTriePosition>;
 
-// Matching result for a specific WenzhouneseTrie.
-struct MatchedWenzhouneseTrieNodes {
-    MatchedWenzhouneseTrieNodes(const WenzhouneseTrie *trie, size_t size)
-        : trie_(trie), size_(size) {}
-    FCITX_INLINE_DEFINE_DEFAULT_DTOR_COPY_AND_MOVE(MatchedWenzhouneseTrieNodes)
-
-    const WenzhouneseTrie *trie_;
-    WenzhouneseTriePositions triePositions_;
-
-    // Size of syllables.
-    size_t size_;
+// Active prefix state while traversing a layered dictionary's Hanzi word trie.
+struct LayeredTriePosition {
+    uint64_t wordPos = 0;
+    float accCost = 0.0f;
+    std::string word;
+    std::string encodedWenzhounese;
 };
 
-// A cache to store the matched word, encoded Full Wenzhounese for this word and
-// the
-// adjustment score.
+using LayeredTriePositions = std::vector<LayeredTriePosition>;
+
+// A cache entry for a matched word, its encoded Full Wenzhounese, and the
+// adjustment cost.
 struct WenzhouneseMatchResult {
     WenzhouneseMatchResult(std::string_view s, float value,
                            std::string_view encodedWenzhounese)
@@ -49,25 +49,59 @@ struct WenzhouneseMatchResult {
     std::string encodedWenzhounese_;
 };
 
-// class to store current SegmentGraphPath leads to this match and the match
-// reuslt.
+// Matching result for a specific explicit WenzhouneseTrie or LayeredDictData.
+struct MatchedWenzhouneseTrieNodes {
+    MatchedWenzhouneseTrieNodes(const WenzhouneseTrie *trie, size_t size)
+        : trie_(trie), size_(size) {}
+    MatchedWenzhouneseTrieNodes(const LayeredDictData *layered, size_t size)
+        : layered_(layered), size_(size) {}
+    FCITX_INLINE_DEFINE_DEFAULT_DTOR_COPY_AND_MOVE(MatchedWenzhouneseTrieNodes)
+
+    const void *cacheKey() const {
+        return layered_ ? static_cast<const void *>(layered_)
+                        : static_cast<const void *>(trie_);
+    }
+
+    const WenzhouneseTrie *trie_ = nullptr;
+    const LayeredDictData *layered_ = nullptr;
+    WenzhouneseTriePositions triePositions_;
+    LayeredTriePositions layeredPositions_;
+    std::vector<WenzhouneseMatchResult> layeredMatches_;
+
+    // Size of syllables.
+    size_t size_ = 0;
+};
+
+// Class to store current SegmentGraphPath leading to this match and the match
+// result.
 struct MatchedWenzhounesePath {
     MatchedWenzhounesePath(const WenzhouneseTrie *trie, size_t size,
                            SegmentGraphPath path)
         : result_(std::make_shared<MatchedWenzhouneseTrieNodes>(trie, size)),
           path_(std::move(path)) {}
 
+    MatchedWenzhounesePath(const LayeredDictData *layered, size_t size,
+                           SegmentGraphPath path)
+        : result_(std::make_shared<MatchedWenzhouneseTrieNodes>(layered, size)),
+          path_(std::move(path)) {}
+
     MatchedWenzhounesePath(std::shared_ptr<MatchedWenzhouneseTrieNodes> result,
                            SegmentGraphPath path)
-        : result_(result), path_(std::move(path)) {}
+        : result_(std::move(result)), path_(std::move(path)) {}
 
     FCITX_INLINE_DEFINE_DEFAULT_DTOR_COPY_AND_MOVE(MatchedWenzhounesePath)
 
     auto &triePositions() { return result_->triePositions_; }
     const auto &triePositions() const { return result_->triePositions_; }
+    auto &layeredPositions() { return result_->layeredPositions_; }
+    const auto &layeredPositions() const { return result_->layeredPositions_; }
+    auto &layeredMatches() { return result_->layeredMatches_; }
+    const auto &layeredMatches() const { return result_->layeredMatches_; }
     const WenzhouneseTrie *trie() const { return result_->trie_; }
+    const LayeredDictData *layered() const { return result_->layered_; }
+    const void *cacheKey() const { return result_->cacheKey(); }
 
-    // Size of syllables. not necessarily equal to size of path_, because there
+    // Size of syllables. Not necessarily equal to size of path_, because there
     // may be separators.
     auto size() const { return result_->size_; }
 
@@ -75,7 +109,7 @@ struct MatchedWenzhounesePath {
     SegmentGraphPath path_;
 };
 
-// This need to be keep sync with WenzhouneseSegmentGraphPathHasher
+// This needs to stay in sync with WenzhouneseSegmentGraphPathHasher.
 class WenzhouneseStringHasher {
 public:
     size_t operator()(const std::string &s) const {
@@ -89,26 +123,25 @@ public:
     }
 };
 
-// A list of all search paths
+// A list of all search paths.
 typedef std::vector<MatchedWenzhounesePath> MatchedWenzhounesePaths;
 
 // Map from SegmentGraphNode to Search Paths.
 typedef std::unordered_map<const SegmentGraphNode *, MatchedWenzhounesePaths>
     NodeToMatchedWenzhounesePathsMap;
 
-// A cache for all WenzhouneseTries. From a wenzhounese string to its matched
-// WenzhouneseTrieNode
+// A cache for all tries/layered dicts from a wenzhounese path string to its
+// matched nodes.
 typedef std::unordered_map<
-    const WenzhouneseTrie *,
+    const void *,
     LRUCache<std::string, std::shared_ptr<MatchedWenzhouneseTrieNodes>,
              WenzhouneseStringHasher>>
     WenzhouneseTrieNodeCache;
 
 // A cache for WenzhouneseMatchResult.
 typedef std::unordered_map<
-    const WenzhouneseTrie *,
-    LRUCache<std::string, std::vector<WenzhouneseMatchResult>,
-             WenzhouneseStringHasher>>
+    const void *, LRUCache<std::string, std::vector<WenzhouneseMatchResult>,
+                           WenzhouneseStringHasher>>
     WenzhouneseMatchResultCache;
 
 class WenzhouneseMatchStatePrivate {

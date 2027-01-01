@@ -9,6 +9,7 @@
 
 #include "libimewenzhounese_export.h"
 #include <libime/core/triedictionary.h>
+#include <libime/wenzhounese/wenzhouneseencoder.h>
 
 namespace libime {
 namespace wenzhounese {
@@ -31,9 +32,20 @@ public:
     explicit WenzhouneseDictionary();
     ~WenzhouneseDictionary();
 
-    // Load dicitonary for a specific dict.
+    // Load dictionary for a specific dict.
     void load(size_t idx, std::istream &in, WenzhouneseDictFormat format);
     void load(size_t idx, const char *filename, WenzhouneseDictFormat format);
+
+    // Load a layered dictionary from separate character-reading, phrase, and
+    // optional explicit-reading text streams/files.
+    void loadLayered(size_t idx, std::istream &charsIn, std::istream &phrasesIn,
+                     std::istream *explicitIn = nullptr);
+    void loadLayered(size_t idx, const char *charsFilename,
+                     const char *phrasesFilename,
+                     const char *explicitFilename = nullptr);
+
+    void setFlags(WenzhouneseFuzzyFlags flags);
+    WenzhouneseFuzzyFlags flags() const;
 
     // Match the word by encoded wenzhounese.
     void matchWords(const char *data, size_t size,

@@ -8,10 +8,20 @@
 #define _LIBIME_WENZHOUNESE_WENZHOUNESEENCODER_H_
 
 #include "libimewenzhounese_export.h"
+#include <cstdint>
+#include <fcitx-utils/flags.h>
 #include <libime/core/segmentgraph.h>
 
 namespace libime {
 namespace wenzhounese {
+
+enum class WenzhouneseFuzzyFlag : uint32_t {
+    None = 0,
+    VoicedInitials = (1 << 0),
+    Spelling2004 = (1 << 1),
+};
+
+using WenzhouneseFuzzyFlags = fcitx::Flags<WenzhouneseFuzzyFlag>;
 
 enum class WenzhouneseInitial : char {
     Invalid = 0,
@@ -126,8 +136,9 @@ using MatchedWenzhouneseSyllables =
 
 class LIBIMEWENZHOUNESE_EXPORT WenzhouneseEncoder {
 public:
-    static SegmentGraph parseUserWenzhounese(std::string wenzhounese,
-                                             bool inner = true);
+    static SegmentGraph parseUserWenzhounese(
+        std::string wenzhounese, bool inner = true,
+        WenzhouneseFuzzyFlags flags = WenzhouneseFuzzyFlag::None);
     static std::vector<char> encodeOneUserWenzhounese(std::string wenzhounese);
     static bool isValidUserWenzhounese(const char *data, size_t size);
 
@@ -140,7 +151,8 @@ public:
     }
 
     static MatchedWenzhouneseSyllables
-    stringToSyllables(std::string_view wenzhounese);
+    stringToSyllables(std::string_view wenzhounese,
+                      WenzhouneseFuzzyFlags flags = WenzhouneseFuzzyFlag::None);
 
     static const std::string &initialToString(WenzhouneseInitial initial);
     static WenzhouneseInitial stringToInitial(const std::string &str);

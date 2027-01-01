@@ -34,6 +34,8 @@ public:
 
     bool innerSegment() const;
     void setInnerSegment(bool inner);
+    WenzhouneseFuzzyFlags fuzzyFlags() const;
+    void setFuzzyFlags(WenzhouneseFuzzyFlags flags);
     size_t nbest() const;
     void setNBest(size_t n);
     size_t beamSize() const;
